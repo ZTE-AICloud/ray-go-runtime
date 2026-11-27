@@ -15,12 +15,20 @@
 package instance_manager
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
+	"unicode/utf16"
 
 	"github.com/mohae/deepcopy"
 	"github.com/ray-project/ray/go/internal/autoscaler"
@@ -145,12 +153,13 @@ func NewFileConfigReader(configFilePath string, skipContentHashIn ...bool) (ICon
 		skipContentHash = skipContentHashIn[0]
 	}
 
-	// TODO: filepath.Abs cannot produce the correct absolute config file path
-	// here, so the caller must provide the correct absolute config file path.
-	//configFilePath, err = filepath.Abs(configFilePath)
 	configFilePath, err = common.ExpandUser(configFilePath)
 	if err != nil {
 		return nil, err
+	}
+	configFilePath, err = filepath.Abs(configFilePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve absolute config file path: %w", err)
 	}
 	if _, err = os.Stat(configFilePath); err != nil {
 		return nil, err
@@ -570,6 +579,7 @@ func (asConfig *AutoscalingConfig) GetNodeTypeConfigs() map[string]*NodeTypeConf
 		return nil
 	}
 
+	authConfig, _ := asConfig.Configs["auth"].(map[string]interface{})
 	nodeTypeConfigs := make(map[string]*NodeTypeConfig, len(availableNodeTypes))
 	for nodeType, raw := range availableNodeTypes {
 		nodeConfig, ok := raw.(map[string]interface{})
@@ -585,23 +595,193 @@ func (asConfig *AutoscalingConfig) GetNodeTypeConfigs() map[string]*NodeTypeConf
 		if v, ok := nodeConfig["idle_timeout_s"]; ok && v != nil {
 			idleTimeoutS = toFloat64(v, 0)
 		}
+		launchConf, _ := nodeConfig["node_config"].(map[string]interface{})
 		nodeTypeConfigs[nodeType] = &NodeTypeConfig{
-			Name:            nodeType,
-			MinWorkerNodes:  int32(toInt64(nodeConfig["min_workers"], 0)),
-			MaxWorkerNodes:  int32(maxWorkerNodes),
-			IdleWorkerNodes: int32(toInt64(nodeConfig["idle_workers"], 0)),
-			IdleTimeoutS:    idleTimeoutS,
-			Resources:       toFloat64Map(nodeConfig["resources"]),
-			Labels:          toStringMap(nodeConfig["labels"]),
-			// LaunchConfigHash corresponds to Python
-			// hash_launch_conf(node_config, auth); the Go port does not have
-			// that hash computation yet, so it stays empty for now (the
-			// scheduler skips the launch config check on an empty hash).
-			// TODO: fill this field after porting hash_launch_conf.
-			LaunchConfigHash: "",
+			Name:             nodeType,
+			MinWorkerNodes:   int32(toInt64(nodeConfig["min_workers"], 0)),
+			MaxWorkerNodes:   int32(maxWorkerNodes),
+			IdleWorkerNodes:  int32(toInt64(nodeConfig["idle_workers"], 0)),
+			IdleTimeoutS:     idleTimeoutS,
+			Resources:        toFloat64Map(nodeConfig["resources"]),
+			Labels:           toStringMap(nodeConfig["labels"]),
+			LaunchConfigHash: hashLaunchConf(launchConf, authConfig),
 		}
 	}
 	return nodeTypeConfigs
+}
+
+// hashLaunchConf computes a deterministic launch configuration hash matching
+// Python's ray.autoscaler._private.util.hash_launch_conf(node_conf, auth):
+// SHA-256 of Python json.dumps([node_conf, full_auth], sort_keys=True) encoded
+// as lowercase unpadded base32hex (RFC 4648). For ssh_private_key and
+// ssh_public_key in auth, readable file paths are replaced with the key
+// contents so hashes match across machines where keys live at different paths.
+func hashLaunchConf(nodeConf, auth map[string]interface{}) string {
+	if nodeConf == nil {
+		nodeConf = map[string]interface{}{}
+	}
+	fullAuth := make(map[string]interface{}, len(auth))
+	for k, v := range auth {
+		fullAuth[k] = v
+	}
+	for _, keyType := range []string{"ssh_private_key", "ssh_public_key"} {
+		if keyPath, ok := fullAuth[keyType].(string); ok && keyPath != "" {
+			expanded, err := common.ExpandUser(keyPath)
+			if err != nil {
+				log.Log.Error(err, "failed to expand ssh key path for launch config hash", "key", keyType)
+				continue
+			}
+			content, err := os.ReadFile(expanded)
+			if err != nil {
+				log.Log.Error(err, "failed to read ssh key for launch config hash", "key", keyType, "path", expanded)
+				continue
+			}
+			fullAuth[keyType] = string(content)
+		}
+	}
+	encoded, err := pythonJSONDumps([]interface{}{nodeConf, fullAuth})
+	if err != nil {
+		log.Log.Error(err, "failed to serialize launch config for hashing")
+		return ""
+	}
+	digest := sha256.Sum256(encoded)
+	return strings.ToLower(base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(digest[:]))
+}
+
+// pythonJSONDumps serializes v identically to Python's
+// json.dumps(v, sort_keys=True) (default separators ", " and ": ",
+// ensure_ascii=True, no HTML escaping, integral floats formatted with ".0").
+func pythonJSONDumps(v interface{}) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := writePythonJSON(&buf, v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writePythonJSON(buf *bytes.Buffer, v interface{}) error {
+	switch val := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if val {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case string:
+		writePythonJSONString(buf, val)
+	case int:
+		buf.WriteString(strconv.Itoa(val))
+	case int64:
+		buf.WriteString(strconv.FormatInt(val, 10))
+	case int32:
+		buf.WriteString(strconv.FormatInt(int64(val), 10))
+	case uint64:
+		buf.WriteString(strconv.FormatUint(val, 10))
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return fmt.Errorf("non-finite float %v not supported in launch config hash", val)
+		}
+		s := strconv.FormatFloat(val, 'g', -1, 64)
+		if !strings.ContainsAny(s, ".eE") {
+			s += ".0"
+		}
+		buf.WriteString(s)
+	case float32:
+		return writePythonJSON(buf, float64(val))
+	case []interface{}:
+		buf.WriteByte('[')
+		for i, elem := range val {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			if err := writePythonJSON(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+	case []string:
+		buf.WriteByte('[')
+		for i, elem := range val {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writePythonJSONString(buf, elem)
+		}
+		buf.WriteByte(']')
+	case map[string]interface{}:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writePythonJSONString(buf, k)
+			buf.WriteString(": ")
+			if err := writePythonJSON(buf, val[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	case map[string]string:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writePythonJSONString(buf, k)
+			buf.WriteString(": ")
+			writePythonJSONString(buf, val[k])
+		}
+		buf.WriteByte('}')
+	default:
+		return fmt.Errorf("unsupported launch config value type %T", v)
+	}
+	return nil
+}
+
+func writePythonJSONString(buf *bytes.Buffer, s string) {
+	buf.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			buf.WriteString(`\"`)
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\r':
+			buf.WriteString(`\r`)
+		case '\t':
+			buf.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				fmt.Fprintf(buf, `\u%04x`, r)
+			} else if r <= 0x7f {
+				buf.WriteByte(byte(r))
+			} else if r <= 0xffff {
+				fmt.Fprintf(buf, `\u%04x`, r)
+			} else {
+				r1, r2 := utf16.EncodeRune(r)
+				fmt.Fprintf(buf, `\u%04x\u%04x`, r1, r2)
+			}
+		}
+	}
+	buf.WriteByte('"')
 }
 
 // GetMaxNumWorkerNodes returns the configured max number of worker nodes, nil

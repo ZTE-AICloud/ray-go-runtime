@@ -122,6 +122,111 @@ max_workers: 1
 			t.Fatal("Expected error for non-existent file")
 		}
 	})
+
+	t.Run("RelativePathResolvedToAbsolute", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		configFile := filepath.Join(tmpDir, "config.yaml")
+		configContent := `
+provider:
+  type: local
+  head_ip: 127.0.0.1
+  worker_ips:
+    - 127.0.0.2
+head_node_type: local.cluster.node
+max_workers: 1
+`
+		if err := os.WriteFile(configFile, []byte(configContent), 0644); err != nil {
+			t.Fatalf("Failed to create config file: %v", err)
+		}
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd: %v", err)
+		}
+		if err := os.Chdir(tmpDir); err != nil {
+			t.Fatalf("Chdir: %v", err)
+		}
+		defer func() { _ = os.Chdir(origWD) }()
+
+		reader, err := NewFileConfigReader("config.yaml", true)
+		if err != nil {
+			t.Fatalf("NewFileConfigReader with relative path: %v", err)
+		}
+		fcr := reader.(*FileConfigReader)
+		if !filepath.IsAbs(fcr.configFilePath) {
+			t.Errorf("Expected absolute configFilePath, got %q", fcr.configFilePath)
+		}
+		if fcr.configFilePath != configFile {
+			t.Errorf("Expected configFilePath %q, got %q", configFile, fcr.configFilePath)
+		}
+	})
+}
+
+func TestHashLaunchConfAndNodeTypeConfigs(t *testing.T) {
+	tmpDir := t.TempDir()
+	key1 := filepath.Join(tmpDir, "id_rsa_1")
+	key2 := filepath.Join(tmpDir, "id_rsa_2")
+	if err := os.WriteFile(key1, []byte("SECRET_KEY_MATERIAL"), 0600); err != nil {
+		t.Fatalf("write key1: %v", err)
+	}
+	if err := os.WriteFile(key2, []byte("SECRET_KEY_MATERIAL"), 0600); err != nil {
+		t.Fatalf("write key2: %v", err)
+	}
+
+	nodeConf := map[string]interface{}{"InstanceType": "m5.large"}
+	h1 := hashLaunchConf(nodeConf, map[string]interface{}{"ssh_user": "ubuntu", "ssh_private_key": key1})
+	h2 := hashLaunchConf(nodeConf, map[string]interface{}{"ssh_user": "ubuntu", "ssh_private_key": key2})
+	if h1 == "" {
+		t.Fatal("Expected non-empty LaunchConfigHash")
+	}
+	if h1 != h2 {
+		t.Errorf("Expected identical hashes for same key content at different paths: %q != %q", h1, h2)
+	}
+
+	h3 := hashLaunchConf(map[string]interface{}{"InstanceType": "m5.xlarge"}, map[string]interface{}{"ssh_user": "ubuntu", "ssh_private_key": key1})
+	if h1 == h3 {
+		t.Errorf("Expected different hashes for different node configs, got %q", h1)
+	}
+
+	// Golden hash verified against Python ray.autoscaler._private.util.hash_launch_conf
+	// with HTML characters, integral float, and non-ASCII string.
+	goldenNodeConf := map[string]interface{}{
+		"InstanceType": "m5.large",
+		"Cmd":          "a<b>&c",
+		"Num":          float64(1),
+		"Name":         "中文",
+	}
+	goldenHash := hashLaunchConf(goldenNodeConf, map[string]interface{}{"ssh_user": "ubuntu", "ssh_private_key": key1})
+	const wantPythonGolden = "m2bnifj3n5ttkds2d7kmv8953mu0rr7k9f1csbiu2ct60hnnskog"
+	if goldenHash != wantPythonGolden {
+		t.Errorf("hashLaunchConf golden mismatch:\n got: %s\nwant: %s", goldenHash, wantPythonGolden)
+	}
+
+	configs := map[string]interface{}{
+		"provider": map[string]interface{}{
+			"type":       "local",
+			"head_ip":    "127.0.0.1",
+			"worker_ips": []interface{}{"127.0.0.2"},
+		},
+		"auth": map[string]interface{}{
+			"ssh_user":        "ubuntu",
+			"ssh_private_key": key1,
+		},
+		"head_node_type": "local.cluster.node",
+		"max_workers":    1,
+	}
+	asConfig, err := NewAutoscalingConfig(configs, true)
+	if err != nil {
+		t.Fatalf("NewAutoscalingConfig: %v", err)
+	}
+	nodeTypes := asConfig.GetNodeTypeConfigs()
+	ntc, ok := nodeTypes["local.cluster.node"]
+	if !ok {
+		t.Fatal("Expected local.cluster.node in GetNodeTypeConfigs")
+	}
+	if ntc.LaunchConfigHash == "" {
+		t.Error("Expected LaunchConfigHash to be populated")
+	}
 }
 
 func TestFileConfigReader_GetCachedAutoscalingConfig(t *testing.T) {

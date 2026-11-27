@@ -348,7 +348,7 @@ func (s *ResourceDemandScheduler) terminateOutdatedNodes(ctx *scheduleContext) {
 		}
 		nodeType := node.NodeType
 		nodeTypeConfig := ctx.getNodeTypeConfigs()[nodeType]
-		if nodeTypeConfig == nil || (nodeTypeConfig.LaunchConfigHash != "" && nodeTypeConfig.LaunchConfigHash != node.LaunchConfigHash) {
+		if nodeTypeConfig == nil || (nodeTypeConfig.LaunchConfigHash != "" && node.LaunchConfigHash != "" && nodeTypeConfig.LaunchConfigHash != node.LaunchConfigHash) {
 			node.Status = ToTerminate
 			node.TerminationRequest = &proto.TerminationRequest{
 				Id:             strconv.FormatInt(time.Now().UnixNano(), 10),
