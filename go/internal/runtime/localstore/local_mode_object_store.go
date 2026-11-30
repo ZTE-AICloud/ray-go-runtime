@@ -17,12 +17,20 @@ package localstore
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/ray-project/ray/go/pkg/ids"
 	"github.com/ray-project/ray/go/pkg/runtime/object"
 )
+
+type pendingObject struct {
+	objectID ids.ObjectID
+	obj      *object.NativeRayObject
+	pinner   *runtime.Pinner
+}
 
 // LocalModeObjectStore is the local mode implementation of ObjectStore.
 // It provides in-memory storage for development and testing without requiring a cluster.
@@ -32,6 +40,8 @@ type LocalModeObjectStore struct {
 	mu                 sync.RWMutex
 	cond               *sync.Cond
 	store              map[ids.ObjectID]*object.NativeRayObject
+	pending            map[uint64]*pendingObject
+	nextHandle         uint64
 	objectPutCallbacks []func(ids.ObjectID)
 	checkIntervalMs    int64
 }
@@ -70,6 +80,7 @@ var _ object.ObjectStore = (*LocalModeObjectStore)(nil)
 func NewLocalModeObjectStore(opts ...LocalModeOption) *LocalModeObjectStore {
 	store := &LocalModeObjectStore{
 		store:              make(map[ids.ObjectID]*object.NativeRayObject),
+		pending:            make(map[uint64]*pendingObject),
 		objectPutCallbacks: make([]func(ids.ObjectID), 0),
 		checkIntervalMs:    1, // default 1ms
 	}
@@ -167,29 +178,128 @@ func (l *LocalModeObjectStore) PutRawWithID(obj *object.NativeRayObject, objectI
 	return nil
 }
 
-// CreateOwned allocates a writable buffer in the object store for a new object.
-// Not supported in local mode (no plasma store).
+func (l *LocalModeObjectStore) createPendingLocked(metadata *object.NativeRayObject, dataSize int, objectID ids.ObjectID) (uintptr, uint64) {
+	data := make([]byte, dataSize)
+	var writePtr uintptr
+	var pinner *runtime.Pinner
+	if dataSize > 0 {
+		pinner = &runtime.Pinner{}
+		pinner.Pin(&data[0])
+		writePtr = uintptr(unsafe.Pointer(&data[0]))
+	}
+	obj := &object.NativeRayObject{Data: data}
+	if metadata != nil {
+		if len(metadata.Metadata) > 0 {
+			obj.Metadata = append([]byte(nil), metadata.Metadata...)
+		}
+		if len(metadata.ContainedObjectIds) > 0 {
+			obj.ContainedObjectIds = make([][]byte, len(metadata.ContainedObjectIds))
+			for i, cid := range metadata.ContainedObjectIds {
+				obj.ContainedObjectIds[i] = append([]byte(nil), cid...)
+			}
+		}
+	}
+	l.nextHandle++
+	handle := l.nextHandle
+	l.pending[handle] = &pendingObject{
+		objectID: objectID,
+		obj:      obj,
+		pinner:   pinner,
+	}
+	return writePtr, handle
+}
+
+func (l *LocalModeObjectStore) sealPending(objectID *ids.ObjectID, handle uint64, op string) error {
+	if objectID == nil {
+		return fmt.Errorf("%s: objectID cannot be nil", op)
+	}
+	l.mu.Lock()
+	pending, ok := l.pending[handle]
+	if !ok {
+		l.mu.Unlock()
+		return fmt.Errorf("%s: unknown buffer handle %d", op, handle)
+	}
+	if pending.objectID != *objectID {
+		delete(l.pending, handle)
+		if pending.pinner != nil {
+			pending.pinner.Unpin()
+		}
+		l.mu.Unlock()
+		return fmt.Errorf("%s: handle %d does not match objectID", op, handle)
+	}
+	delete(l.pending, handle)
+	if pending.pinner != nil {
+		pending.pinner.Unpin()
+	}
+
+	var needCallback bool
+	if _, exists := l.store[*objectID]; !exists {
+		l.store[*objectID] = pending.obj
+		needCallback = true
+		l.cond.Broadcast()
+	}
+	callbacks := make([]func(ids.ObjectID), len(l.objectPutCallbacks))
+	copy(callbacks, l.objectPutCallbacks)
+	l.mu.Unlock()
+
+	if needCallback {
+		for _, callback := range callbacks {
+			callback(*objectID)
+		}
+	}
+	return nil
+}
+
+// CreateOwned allocates a pinned in-memory writable buffer for a new object
+// and returns its generated ObjectID, data pointer, and staging handle.
+// Callers write dataSize bytes to the returned pointer and then call SealOwned.
 func (l *LocalModeObjectStore) CreateOwned(metadata *object.NativeRayObject, dataSize int) (*ids.ObjectID, uintptr, uint64, error) {
-	return nil, 0, 0, fmt.Errorf("CreateOwned is not implemented in local mode")
+	if dataSize < 0 {
+		return nil, 0, 0, fmt.Errorf("CreateOwned: dataSize must be non-negative, got %d", dataSize)
+	}
+	objectID := ids.NewObjectID()
+	l.mu.Lock()
+	writePtr, handle := l.createPendingLocked(metadata, dataSize, objectID)
+	l.mu.Unlock()
+	return &objectID, writePtr, handle, nil
 }
 
-// SealOwned finalizes an object created by CreateOwned.
-// Not supported in local mode (no plasma store).
+// SealOwned finalizes an object created by CreateOwned and makes it visible
+// in the local store.
 func (l *LocalModeObjectStore) SealOwned(objectID *ids.ObjectID, handle uint64) error {
-	return fmt.Errorf("SealOwned is not implemented in local mode")
+	return l.sealPending(objectID, handle, "SealOwned")
 }
 
-// CreateExisting allocates a writable buffer for a caller-supplied ObjectID.
-// Returns handle==0 in local mode so callers fall back to the existing
-// in-memory copy path.
+// CreateExisting allocates a pinned in-memory writable buffer for a
+// caller-supplied ObjectID. If the ObjectID already exists in the store,
+// returns (0, 0, nil) matching NativeObjectStore's already-exists contract.
 func (l *LocalModeObjectStore) CreateExisting(metadata *object.NativeRayObject, dataSize int, objectID *ids.ObjectID) (uintptr, uint64, error) {
-	return 0, 0, nil
+	if objectID == nil {
+		return 0, 0, fmt.Errorf("CreateExisting: objectID cannot be nil")
+	}
+	if dataSize < 0 {
+		return 0, 0, fmt.Errorf("CreateExisting: dataSize must be non-negative, got %d", dataSize)
+	}
+	l.mu.Lock()
+	if _, exists := l.store[*objectID]; exists {
+		l.mu.Unlock()
+		return 0, 0, nil
+	}
+	for _, p := range l.pending {
+		if p.objectID == *objectID {
+			l.mu.Unlock()
+			return 0, 0, nil
+		}
+	}
+	writePtr, handle := l.createPendingLocked(metadata, dataSize, *objectID)
+	l.mu.Unlock()
+	return writePtr, handle, nil
 }
 
-// SealExisting finalizes an object created by CreateExisting.
-// Not supported in local mode (no plasma store).
+// SealExisting finalizes an object created by CreateExisting and makes it
+// visible in the local store.
 func (l *LocalModeObjectStore) SealExisting(objectID *ids.ObjectID, handle uint64) error {
-	return fmt.Errorf("SealExisting is not implemented in local mode")
+	return l.sealPending(objectID, handle, "SealExisting")
 }
 
 // getRawInternal is the internal implementation for retrieving objects.
@@ -410,13 +520,22 @@ func (l *LocalModeObjectStore) countReady(objectIDs []*ids.ObjectID) int {
 	return count
 }
 
-// Delete deletes objects from the object store.
+// Delete deletes objects from the object store and cancels any unsealed
+// pending creates for those ObjectIDs.
 func (l *LocalModeObjectStore) Delete(objectIDs []*ids.ObjectID, localOnly bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	for _, oid := range objectIDs {
 		delete(l.store, *oid)
+		for h, p := range l.pending {
+			if p.objectID == *oid {
+				if p.pinner != nil {
+					p.pinner.Unpin()
+				}
+				delete(l.pending, h)
+			}
+		}
 	}
 	return nil
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/ray-project/ray/go/pkg/ids"
 	"github.com/ray-project/ray/go/pkg/runtime/object"
@@ -349,4 +350,65 @@ func TestGetAllReferenceCounts(t *testing.T) {
 func TestObjectStoreInterfaceCompliance(t *testing.T) {
 	// Compile-time check that LocalModeObjectStore implements object.ObjectStore.
 	var _ object.ObjectStore = NewLocalModeObjectStore()
+}
+
+func TestCreateOwnedAndSealOwned(t *testing.T) {
+	store := NewLocalModeObjectStore()
+	var callbackIDs []ids.ObjectID
+	store.AddObjectPutCallback(func(oid ids.ObjectID) {
+		callbackIDs = append(callbackIDs, oid)
+	})
+
+	payload := []byte("hello zero-copy owned")
+	meta := &object.NativeRayObject{Metadata: []byte("RAW")}
+	oid, writePtr, handle, err := store.CreateOwned(meta, len(payload))
+	require.NoError(t, err)
+	require.NotNil(t, oid)
+	require.NotZero(t, writePtr)
+	require.NotZero(t, handle)
+	assert.False(t, store.IsObjectReady(*oid))
+
+	// Write payload directly into the pinned staging buffer.
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(writePtr)), len(payload))
+	copy(dst, payload)
+
+	require.NoError(t, store.SealOwned(oid, handle))
+	assert.True(t, store.IsObjectReady(*oid))
+	require.Equal(t, []ids.ObjectID{*oid}, callbackIDs)
+
+	objs, err := store.GetRaw([]*ids.ObjectID{oid}, -1, "RAW")
+	require.NoError(t, err)
+	require.Len(t, objs, 1)
+	assert.Equal(t, payload, objs[0].Data)
+	assert.Equal(t, []byte("RAW"), objs[0].Metadata)
+
+	// Re-sealing the same handle fails.
+	assert.Error(t, store.SealOwned(oid, handle))
+}
+
+func TestCreateExistingAndSealExisting(t *testing.T) {
+	store := NewLocalModeObjectStore()
+	oid := newObjectID()
+	payload := []byte("explicit-id-payload")
+
+	writePtr, handle, err := store.CreateExisting(&object.NativeRayObject{Metadata: []byte("META")}, len(payload), oid)
+	require.NoError(t, err)
+	require.NotZero(t, writePtr)
+	require.NotZero(t, handle)
+
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(writePtr)), len(payload))
+	copy(dst, payload)
+	require.NoError(t, store.SealExisting(oid, handle))
+
+	objs, err := store.GetRaw([]*ids.ObjectID{oid}, -1, "META")
+	require.NoError(t, err)
+	require.Len(t, objs, 1)
+	assert.Equal(t, payload, objs[0].Data)
+	assert.Equal(t, []byte("META"), objs[0].Metadata)
+
+	// Calling CreateExisting for an already-present ObjectID returns (0, 0, nil).
+	writePtr2, handle2, err := store.CreateExisting(&object.NativeRayObject{Metadata: []byte("META")}, len(payload), oid)
+	require.NoError(t, err)
+	assert.Zero(t, writePtr2)
+	assert.Zero(t, handle2)
 }

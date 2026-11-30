@@ -33,56 +33,99 @@ type ResourceManager interface {
 	ClearWorkerResources(workerID ids.UniqueID)
 }
 
+// ResourceFetcher queries the backing runtime (e.g., Raylet / GCS) for the
+// resource IDs allocated to a worker when not present in the local cache.
+type ResourceFetcher func(workerID ids.UniqueID) map[string][]string
+
+// Option configures a ResourceManagerImpl instance.
+type Option func(*ResourceManagerImpl)
+
+// WithResourceFetcher configures a backing fetcher used on cache misses in
+// GetWorkerResourceIds.
+func WithResourceFetcher(fetcher ResourceFetcher) Option {
+	return func(r *ResourceManagerImpl) {
+		r.fetcher = fetcher
+	}
+}
+
 // ResourceManagerImpl implements ResourceManager with caching support.
 type ResourceManagerImpl struct {
 	// workerResources caches worker resource mappings
 	workerResources map[ids.UniqueID]map[string][]string
+	fetcher         ResourceFetcher
 	mu              sync.RWMutex
 }
 
 // NewResourceManager creates a new ResourceManager instance.
-func NewResourceManager() *ResourceManagerImpl {
-	return &ResourceManagerImpl{
+func NewResourceManager(opts ...Option) *ResourceManagerImpl {
+	rm := &ResourceManagerImpl{
 		workerResources: make(map[ids.UniqueID]map[string][]string),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(rm)
+		}
+	}
+	return rm
+}
+
+// SetResourceFetcher sets or replaces the backing resource fetcher used on
+// cache misses and invalidates previously cached entries so subsequent queries
+// consult the new fetcher.
+func (r *ResourceManagerImpl) SetResourceFetcher(fetcher ResourceFetcher) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fetcher = fetcher
+	r.workerResources = make(map[ids.UniqueID]map[string][]string)
 }
 
 // GetWorkerResourceIds returns the resource IDs allocated to a worker.
-// This implementation first checks the cache, then queries the Raylet if needed.
+// This implementation first checks the cache, then queries the configured
+// resource fetcher if needed.
 func (r *ResourceManagerImpl) GetWorkerResourceIds(workerID ids.UniqueID) map[string][]string {
 	// 1. Check cache first
 	r.mu.RLock()
 	resourceMap, ok := r.workerResources[workerID]
+	fetcher := r.fetcher
 	r.mu.RUnlock()
 
 	if ok {
 		return resourceMap
 	}
 
-	// 2. Query Raylet resource scheduler (placeholder for now)
-	// TODO: Implement actual Raylet query via GCS client
-	resourceMap = r.queryRayletResources(workerID)
+	// 2. Query backing fetcher outside the lock to avoid blocking concurrent reads.
+	resourceMap = queryRayletResources(fetcher, workerID)
 
-	// 3. Cache the result
-	r.mu.Lock()
-	r.workerResources[workerID] = resourceMap
-	r.mu.Unlock()
+	// 3. Cache the result (skip caching empty results when a live fetcher is
+	// configured so transient / pre-registration misses can recover).
+	if fetcher == nil || len(resourceMap) > 0 {
+		r.mu.Lock()
+		if existing, exists := r.workerResources[workerID]; exists {
+			r.mu.Unlock()
+			return existing
+		}
+		r.workerResources[workerID] = resourceMap
+		r.mu.Unlock()
+	}
 
 	return resourceMap
 }
 
-// queryRayletResources queries the Raylet for worker resource allocations.
-// This is a placeholder implementation that returns empty resource map.
-// In the full implementation, this would query the Raylet via RPC.
-func (r *ResourceManagerImpl) queryRayletResources(workerID ids.UniqueID) map[string][]string {
-	// Placeholder: Return empty resource map
-	// In production, this would:
-	// 1. Create RPC request to Raylet
-	// 2. Query resource allocations for workerID
-	// 3. Parse response and return resource map
-
-	// For now, return empty map
-	return make(map[string][]string)
+func queryRayletResources(fetcher ResourceFetcher, workerID ids.UniqueID) map[string][]string {
+	if fetcher == nil {
+		return make(map[string][]string)
+	}
+	fetched := fetcher(workerID)
+	if fetched == nil {
+		return make(map[string][]string)
+	}
+	cloned := make(map[string][]string, len(fetched))
+	for k, v := range fetched {
+		cp := make([]string, len(v))
+		copy(cp, v)
+		cloned[k] = cp
+	}
+	return cloned
 }
 
 // SetWorkerResources sets the resource allocation for a worker (for testing).

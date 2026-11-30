@@ -19,11 +19,14 @@ package task_events
 
 import (
 	"context"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ray-project/ray/go/internal/dashboard/head"
 	"github.com/ray-project/ray/go/pkg/log"
@@ -31,11 +34,40 @@ import (
 	gproto "google.golang.org/protobuf/proto"
 )
 
+const (
+	defaultReconcileInterval    = 30 * time.Second
+	defaultReconcileTimeout     = 5 * time.Second
+	defaultReconcileErrInterval = 60 * time.Second
+	defaultJobGrace             = 15 * time.Second // RAY_gcs_mark_task_failed_on_job_done_delay_ms
+	defaultWorkerGrace          = 1 * time.Second  // RAY_gcs_mark_task_failed_on_worker_dead_delay_ms
+)
+
+type gcsReconcileClient interface {
+	GetAllJobInfo(ctx context.Context, req *proto.GetAllJobInfoRequest) (*proto.GetAllJobInfoReply, error)
+	GetAllWorkerInfo(ctx context.Context, req *proto.GetAllWorkerInfoRequest) (*proto.GetAllWorkerInfoReply, error)
+}
+
 // TaskEventsHead implements head.HeadModule for in-head task event storage and querying.
 type TaskEventsHead struct {
-	cfg    *head.HeadConfig
-	client *head.GCSClient
-	store  *TaskEventStore
+	cfg               *head.HeadConfig
+	client            *head.GCSClient
+	reconcileClient   gcsReconcileClient
+	reconcileInterval time.Duration
+	jobGrace          time.Duration
+	workerGrace       time.Duration
+	now               func() time.Time
+	lastJobErrLog     time.Time
+	lastWorkerErrLog  time.Time
+	store             *TaskEventStore
+}
+
+func envDurationMs(envKey string, fallback time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+		if ms, err := strconv.ParseInt(v, 10, 64); err == nil && ms >= 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return fallback
 }
 
 // New creates a TaskEventsHead module.
@@ -46,10 +78,19 @@ func New(cfg *head.HeadConfig, client *head.GCSClient) *TaskEventsHead {
 			maxItems = n
 		}
 	}
+	var rc gcsReconcileClient
+	if client != nil {
+		rc = client
+	}
 	return &TaskEventsHead{
-		cfg:    cfg,
-		client: client,
-		store:  NewTaskEventStore(maxItems),
+		cfg:               cfg,
+		client:            client,
+		reconcileClient:   rc,
+		reconcileInterval: defaultReconcileInterval,
+		jobGrace:          envDurationMs("RAY_gcs_mark_task_failed_on_job_done_delay_ms", defaultJobGrace),
+		workerGrace:       envDurationMs("RAY_gcs_mark_task_failed_on_worker_dead_delay_ms", defaultWorkerGrace),
+		now:               time.Now,
+		store:             NewTaskEventStore(maxItems),
 	}
 }
 
@@ -77,14 +118,133 @@ func (h *TaskEventsHead) RegisterHTTP(mux *http.ServeMux) error {
 // with an unbounded request.
 const maxRequestBodyBytes = 100 * 1024 * 1024
 
-// Start has no background work: the store is populated by the HTTP handlers.
-//
-// Unlike GcsTaskManager and the Python TaskEventManager, no reconciliation
-// against the GCS worker-delta/job channels is wired up yet, so attempts
-// whose worker crashes or whose driver exits stay RUNNING in query results
-// until they are evicted.
+// Start runs a background GCS reconciliation loop that marks non-terminal
+// task attempts as FAILED when their job finishes or their executing worker
+// dies, preventing crashed workers or exited drivers from leaving attempts
+// stuck in RUNNING until eviction.
 func (h *TaskEventsHead) Start(ctx context.Context) error {
+	if h.reconcileClient == nil {
+		return nil
+	}
+	interval := h.reconcileInterval
+	if interval <= 0 {
+		interval = defaultReconcileInterval
+	}
+	go h.reconcileLoop(ctx, interval)
 	return nil
+}
+
+func (h *TaskEventsHead) reconcileLoop(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.ReconcileOnce(ctx)
+		}
+	}
+}
+
+// ReconcileOnce queries GCS for dead jobs and dead workers and transitions any
+// still non-terminal task attempts belonging to them to FAILED once the
+// configured grace period has elapsed. When no non-terminal task attempts exist
+// in the store, both GCS RPCs are skipped.
+func (h *TaskEventsHead) ReconcileOnce(ctx context.Context) {
+	if h.reconcileClient == nil || !h.store.HasNonTerminal() {
+		return
+	}
+
+	nowFn := h.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	// Use independent per-RPC timeouts so a slow call does not starve the other.
+	skip := true
+	jobCtx, jobCancel := context.WithTimeout(ctx, defaultReconcileTimeout)
+	jobReply, err := h.reconcileClient.GetAllJobInfo(jobCtx, &proto.GetAllJobInfoRequest{
+		SkipSubmissionJobInfoField: &skip,
+		SkipIsRunningTasksField:    &skip,
+	})
+	jobCancel()
+	if err != nil {
+		if h.lastJobErrLog.IsZero() || now.Sub(h.lastJobErrLog) >= defaultReconcileErrInterval {
+			h.lastJobErrLog = now
+			log.Log.Error(err, "task_events: GCS GetAllJobInfo reconciliation failed")
+		}
+	} else {
+		for _, job := range jobReply.GetJobInfoList() {
+			if !job.GetIsDead() || len(job.GetJobId()) == 0 {
+				continue
+			}
+			endMs := int64(job.GetEndTime())
+			if endMs <= 0 {
+				endMs = job.GetTimestamp()
+			}
+			if endMs > 0 && h.jobGrace > 0 && now.Sub(time.UnixMilli(endMs)) < h.jobGrace {
+				continue
+			}
+			tsNs := endMs * int64(time.Millisecond)
+			if tsNs <= 0 {
+				tsNs = now.UnixNano()
+			}
+			msg := fmt.Sprintf("Job %s exited while task was still non-terminal.", hex.EncodeToString(job.GetJobId()))
+			if n := h.store.MarkJobTasksFailed(job.GetJobId(), tsNs, msg); n > 0 {
+				log.Log.V(1).Info("task_events: reconciled non-terminal tasks for dead job",
+					"job_id", hex.EncodeToString(job.GetJobId()), "count", n)
+			}
+		}
+	}
+
+	if !h.store.HasNonTerminal() {
+		return
+	}
+
+	workerCtx, workerCancel := context.WithTimeout(ctx, defaultReconcileTimeout)
+	workerReply, err := h.reconcileClient.GetAllWorkerInfo(workerCtx, &proto.GetAllWorkerInfoRequest{})
+	workerCancel()
+	if err != nil {
+		if h.lastWorkerErrLog.IsZero() || now.Sub(h.lastWorkerErrLog) >= defaultReconcileErrInterval {
+			h.lastWorkerErrLog = now
+			log.Log.Error(err, "task_events: GCS GetAllWorkerInfo reconciliation failed")
+		}
+	} else {
+		deadWorkers := make(map[string]DeadWorkerInfo)
+		for _, worker := range workerReply.GetWorkerTableData() {
+			if worker.GetIsAlive() {
+				continue
+			}
+			workerID := worker.GetWorkerAddress().GetWorkerId()
+			if len(workerID) == 0 {
+				continue
+			}
+			// WorkerTableData.end_time_ms is in milliseconds (matching C++
+			// GcsTaskManager::MarkTasksFailedOnWorkerDead); timestamp is in seconds.
+			deathMs := int64(worker.GetEndTimeMs())
+			if deathMs <= 0 && worker.GetTimestamp() > 0 {
+				deathMs = worker.GetTimestamp() * 1000
+			}
+			if deathMs > 0 && h.workerGrace > 0 && now.Sub(time.UnixMilli(deathMs)) < h.workerGrace {
+				continue
+			}
+			tsNs := deathMs * int64(time.Millisecond)
+			if tsNs <= 0 {
+				tsNs = now.UnixNano()
+			}
+			msg := worker.GetExitDetail()
+			if msg == "" {
+				msg = fmt.Sprintf("Worker %s died while task was running.", hex.EncodeToString(workerID))
+			}
+			deadWorkers[string(workerID)] = DeadWorkerInfo{TsNs: tsNs, ErrMsg: msg}
+		}
+		if n := h.store.MarkWorkersTasksFailed(deadWorkers); n > 0 {
+			log.Log.V(1).Info("task_events: reconciled non-terminal tasks for dead workers",
+				"dead_workers", len(deadWorkers), "count", n)
+		}
+	}
 }
 
 // Healthy reports whether the module is healthy.

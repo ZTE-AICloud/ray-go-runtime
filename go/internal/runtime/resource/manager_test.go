@@ -108,3 +108,32 @@ func TestResourceManager_Caching(t *testing.T) {
 		assert.Equal(t, map[string][]string{"GPU": {"2", "3"}}, resources3)
 	})
 }
+
+func TestResourceManager_Fetcher(t *testing.T) {
+	workerID := ids.NewUniqueID()
+	calls := 0
+	rm := NewResourceManager(WithResourceFetcher(func(id ids.UniqueID) map[string][]string {
+		calls++
+		assert.Equal(t, workerID, id)
+		return map[string][]string{"GPU": {"0", "1"}}
+	}))
+
+	got1 := rm.GetWorkerResourceIds(workerID)
+	assert.Equal(t, map[string][]string{"GPU": {"0", "1"}}, got1)
+	assert.Equal(t, 1, calls)
+
+	// Second call hits cache without invoking fetcher again.
+	got2 := rm.GetWorkerResourceIds(workerID)
+	assert.Equal(t, map[string][]string{"GPU": {"0", "1"}}, got2)
+	assert.Equal(t, 1, calls)
+
+	// Clearing cache + updating fetcher re-queries the new fetcher.
+	rm.ClearWorkerResources(workerID)
+	rm.SetResourceFetcher(func(id ids.UniqueID) map[string][]string {
+		calls++
+		return map[string][]string{"CPU": {"0", "1"}}
+	})
+	got3 := rm.GetWorkerResourceIds(workerID)
+	assert.Equal(t, map[string][]string{"CPU": {"0", "1"}}, got3)
+	assert.Equal(t, 2, calls)
+}
