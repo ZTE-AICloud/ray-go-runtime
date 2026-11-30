@@ -189,15 +189,16 @@ func TestHashLaunchConfAndNodeTypeConfigs(t *testing.T) {
 	}
 
 	// Golden hash verified against Python ray.autoscaler._private.util.hash_launch_conf
-	// with HTML characters, integral float, and non-ASCII string.
+	// with HTML characters, DEL (0x7f), float range [0, 1e-5, 1e-4, 1.0, 1e6, 1.2345678e6, 1e15, 1e16],
+	// and non-ASCII string.
 	goldenNodeConf := map[string]interface{}{
 		"InstanceType": "m5.large",
-		"Cmd":          "a<b>&c",
-		"Num":          float64(1),
+		"Cmd":          "a<b>&c\x7f",
+		"Nums":         []interface{}{0.0, 1.0, 1e6, 1.2345678e6, 1e15, 1e16, 1e-4, 1e-5},
 		"Name":         "中文",
 	}
 	goldenHash := hashLaunchConf(goldenNodeConf, map[string]interface{}{"ssh_user": "ubuntu", "ssh_private_key": key1})
-	const wantPythonGolden = "m2bnifj3n5ttkds2d7kmv8953mu0rr7k9f1csbiu2ct60hnnskog"
+	const wantPythonGolden = "5dr5sb6s5qjvhf7l1kisu4tsjpmsdhpgdibci7o839tvrut58asg"
 	if goldenHash != wantPythonGolden {
 		t.Errorf("hashLaunchConf golden mismatch:\n got: %s\nwant: %s", goldenHash, wantPythonGolden)
 	}

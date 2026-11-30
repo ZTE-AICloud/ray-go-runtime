@@ -52,6 +52,7 @@ type TaskEventStore struct {
 	byAttempt       map[taskAttemptKey]*storedTaskEvent
 	byTask          map[string]map[int32]*storedTaskEvent
 	byJob           map[string]map[taskAttemptKey]*storedTaskEvent
+	nonTerminal     map[taskAttemptKey]struct{}
 	lru             *list.List // oldest at front, newest at back
 	nextSeq         uint64
 	droppedAttempts map[taskAttemptKey]struct{}
@@ -69,6 +70,7 @@ func NewTaskEventStore(maxItems int) *TaskEventStore {
 		byAttempt:       make(map[taskAttemptKey]*storedTaskEvent),
 		byTask:          make(map[string]map[int32]*storedTaskEvent),
 		byJob:           make(map[string]map[taskAttemptKey]*storedTaskEvent),
+		nonTerminal:     make(map[taskAttemptKey]struct{}),
 		lru:             list.New(),
 		droppedAttempts: make(map[taskAttemptKey]struct{}),
 	}
@@ -79,6 +81,14 @@ func (s *TaskEventStore) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.byAttempt)
+}
+
+// HasNonTerminal reports whether at least one stored task attempt is still in
+// a non-terminal state (neither FINISHED nor FAILED).
+func (s *TaskEventStore) HasNonTerminal() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.nonTerminal) > 0
 }
 
 // RecordDroppedAttempts records worker-side dropped task attempts.
@@ -119,6 +129,11 @@ func (s *TaskEventStore) AddOrReplace(ev *proto.TaskEvents) {
 	key := taskAttemptKey{taskID: string(ev.GetTaskId()), attempt: ev.GetAttemptNumber()}
 	if existing, ok := s.byAttempt[key]; ok {
 		mergeTaskEvents(existing.event, ev)
+		if isTerminalTaskStatus(latestStatus(existing.event)) {
+			delete(s.nonTerminal, key)
+		} else {
+			s.nonTerminal[key] = struct{}{}
+		}
 		s.nextSeq++
 		existing.seq = s.nextSeq
 		s.lru.MoveToBack(existing.elem)
@@ -142,6 +157,9 @@ func (s *TaskEventStore) AddOrReplace(ev *proto.TaskEvents) {
 	}
 	rec.elem = s.lru.PushBack(rec)
 	s.byAttempt[key] = rec
+	if !isTerminalTaskStatus(latestStatus(cloned)) {
+		s.nonTerminal[key] = struct{}{}
+	}
 
 	if s.byTask[key.taskID] == nil {
 		s.byTask[key.taskID] = make(map[int32]*storedTaskEvent)
@@ -161,6 +179,7 @@ func (s *TaskEventStore) removeRecordLocked(rec *storedTaskEvent) {
 		s.lru.Remove(rec.elem)
 	}
 	delete(s.byAttempt, rec.key)
+	delete(s.nonTerminal, rec.key)
 	if m := s.byTask[rec.key.taskID]; m != nil {
 		delete(m, rec.key.attempt)
 		if len(m) == 0 {
@@ -379,7 +398,7 @@ func markTaskAttemptFailed(ev *proto.TaskEvents, tsNs int64, errMsg string) bool
 		ev.StateUpdates.StateTsNs = make(map[int32]int64)
 	}
 	ev.StateUpdates.StateTsNs[int32(proto.TaskStatus_FAILED)] = tsNs
-	if ev.StateUpdates.ErrorInfo == nil && errMsg != "" {
+	if errMsg != "" {
 		ev.StateUpdates.ErrorInfo = &proto.RayErrorInfo{
 			ErrorMessage: errMsg,
 			ErrorType:    proto.ErrorType_WORKER_DIED,
@@ -401,6 +420,7 @@ func (s *TaskEventStore) MarkJobTasksFailed(jobID []byte, tsNs int64, errMsg str
 	updated := 0
 	for _, rec := range records {
 		if markTaskAttemptFailed(rec.event, tsNs, errMsg) {
+			delete(s.nonTerminal, rec.key)
 			updated++
 		}
 	}
@@ -435,6 +455,7 @@ func (s *TaskEventStore) MarkWorkersTasksFailed(deadWorkers map[string]DeadWorke
 			continue
 		}
 		if markTaskAttemptFailed(rec.event, info.TsNs, info.ErrMsg) {
+			delete(s.nonTerminal, rec.key)
 			updated++
 		}
 	}

@@ -35,10 +35,11 @@ import (
 )
 
 const (
-	defaultReconcileInterval = 5 * time.Second
-	defaultReconcileTimeout  = 5 * time.Second
-	defaultJobGrace          = 15 * time.Second // RAY_gcs_mark_task_failed_on_job_done_delay_ms
-	defaultWorkerGrace       = 1 * time.Second  // RAY_gcs_mark_task_failed_on_worker_dead_delay_ms
+	defaultReconcileInterval    = 30 * time.Second
+	defaultReconcileTimeout     = 5 * time.Second
+	defaultReconcileErrInterval = 60 * time.Second
+	defaultJobGrace             = 15 * time.Second // RAY_gcs_mark_task_failed_on_job_done_delay_ms
+	defaultWorkerGrace          = 1 * time.Second  // RAY_gcs_mark_task_failed_on_worker_dead_delay_ms
 )
 
 type gcsReconcileClient interface {
@@ -55,6 +56,8 @@ type TaskEventsHead struct {
 	jobGrace          time.Duration
 	workerGrace       time.Duration
 	now               func() time.Time
+	lastJobErrLog     time.Time
+	lastWorkerErrLog  time.Time
 	store             *TaskEventStore
 }
 
@@ -146,9 +149,10 @@ func (h *TaskEventsHead) reconcileLoop(ctx context.Context, interval time.Durati
 
 // ReconcileOnce queries GCS for dead jobs and dead workers and transitions any
 // still non-terminal task attempts belonging to them to FAILED once the
-// configured grace period has elapsed.
+// configured grace period has elapsed. When no non-terminal task attempts exist
+// in the store, both GCS RPCs are skipped.
 func (h *TaskEventsHead) ReconcileOnce(ctx context.Context) {
-	if h.reconcileClient == nil || h.store.Len() == 0 {
+	if h.reconcileClient == nil || !h.store.HasNonTerminal() {
 		return
 	}
 
@@ -167,7 +171,10 @@ func (h *TaskEventsHead) ReconcileOnce(ctx context.Context) {
 	})
 	jobCancel()
 	if err != nil {
-		log.Log.V(1).Info("task_events: GCS GetAllJobInfo reconciliation failed", "error", err)
+		if h.lastJobErrLog.IsZero() || now.Sub(h.lastJobErrLog) >= defaultReconcileErrInterval {
+			h.lastJobErrLog = now
+			log.Log.Error(err, "task_events: GCS GetAllJobInfo reconciliation failed")
+		}
 	} else {
 		for _, job := range jobReply.GetJobInfoList() {
 			if !job.GetIsDead() || len(job.GetJobId()) == 0 {
@@ -192,11 +199,18 @@ func (h *TaskEventsHead) ReconcileOnce(ctx context.Context) {
 		}
 	}
 
+	if !h.store.HasNonTerminal() {
+		return
+	}
+
 	workerCtx, workerCancel := context.WithTimeout(ctx, defaultReconcileTimeout)
 	workerReply, err := h.reconcileClient.GetAllWorkerInfo(workerCtx, &proto.GetAllWorkerInfoRequest{})
 	workerCancel()
 	if err != nil {
-		log.Log.V(1).Info("task_events: GCS GetAllWorkerInfo reconciliation failed", "error", err)
+		if h.lastWorkerErrLog.IsZero() || now.Sub(h.lastWorkerErrLog) >= defaultReconcileErrInterval {
+			h.lastWorkerErrLog = now
+			log.Log.Error(err, "task_events: GCS GetAllWorkerInfo reconciliation failed")
+		}
 	} else {
 		deadWorkers := make(map[string]DeadWorkerInfo)
 		for _, worker := range workerReply.GetWorkerTableData() {

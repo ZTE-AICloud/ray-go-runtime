@@ -132,17 +132,21 @@ func TestTaskEventsHeadIngestMergeAndQuery(t *testing.T) {
 }
 
 type fakeGCSReconcileClient struct {
-	jobs       []*proto.JobTableData
-	workers    []*proto.WorkerTableData
-	lastJobReq *proto.GetAllJobInfoRequest
+	jobs        []*proto.JobTableData
+	workers     []*proto.WorkerTableData
+	lastJobReq  *proto.GetAllJobInfoRequest
+	jobCalls    int
+	workerCalls int
 }
 
 func (f *fakeGCSReconcileClient) GetAllJobInfo(ctx context.Context, req *proto.GetAllJobInfoRequest) (*proto.GetAllJobInfoReply, error) {
+	f.jobCalls++
 	f.lastJobReq = req
 	return &proto.GetAllJobInfoReply{JobInfoList: f.jobs}, nil
 }
 
 func (f *fakeGCSReconcileClient) GetAllWorkerInfo(ctx context.Context, req *proto.GetAllWorkerInfoRequest) (*proto.GetAllWorkerInfoReply, error) {
+	f.workerCalls++
 	return &proto.GetAllWorkerInfoReply{WorkerTableData: f.workers}, nil
 }
 
@@ -306,5 +310,27 @@ func TestTaskEventsHeadReconcileDeadWorkerAndJob(t *testing.T) {
 	}
 	if got := latestStateName(byName["running_task"]); got != "RUNNING" {
 		t.Errorf("running_task state = %s, want RUNNING", got)
+	}
+}
+
+func TestTaskEventsHeadReconcileSkipsWhenAllTerminal(t *testing.T) {
+	mod := New(&head.HeadConfig{}, nil)
+	mod.store.AddOrReplace(&proto.TaskEvents{
+		TaskId:        []byte("task-done"),
+		AttemptNumber: 0,
+		JobId:         []byte("job-1"),
+		TaskInfo:      &proto.TaskInfoEntry{TaskId: []byte("task-done"), JobId: []byte("job-1"), Name: "done"},
+		StateUpdates: &proto.TaskStateUpdate{
+			StateTsNs: map[int32]int64{int32(proto.TaskStatus_FINISHED): 1000},
+		},
+	})
+	fakeClient := &fakeGCSReconcileClient{}
+	mod.reconcileClient = fakeClient
+
+	mod.ReconcileOnce(context.Background())
+
+	if fakeClient.jobCalls != 0 || fakeClient.workerCalls != 0 {
+		t.Fatalf("expected 0 GCS RPCs when all stored tasks are terminal, got jobCalls=%d workerCalls=%d",
+			fakeClient.jobCalls, fakeClient.workerCalls)
 	}
 }

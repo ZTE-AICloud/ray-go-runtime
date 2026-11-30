@@ -73,15 +73,15 @@ var (
 
 // NativeRuntime is the native implementation of the Runtime interface.
 type NativeRuntime struct {
-	opts            base.InitializeOptions
-	handle          *cgoboundary.Handle
-	mu              sync.RWMutex
+	opts   base.InitializeOptions
+	handle *cgoboundary.Handle
+	mu     sync.RWMutex
 	// shutdownLock is handed to the object store, which holds its read side
 	// around every CGO reference-count call and its write side here around the
 	// C++ teardown. It is separate from mu so that a caller already holding mu
 	// (e.g. an object-store getter) can still release a reference without a
 	// recursive read lock.
-	shutdownLock sync.RWMutex
+	shutdownLock    sync.RWMutex
 	gcsClient       atomic.Pointer[gcs.Client]
 	gcsInitError    atomic.Pointer[error]
 	initialized     atomic.Bool
@@ -95,13 +95,34 @@ type NativeRuntime struct {
 
 // NewNativeRuntime creates a new NativeRuntime instance.
 func NewNativeRuntime(opts base.InitializeOptions) (*NativeRuntime, error) {
-	return &NativeRuntime{
-		opts:            opts,
-		handle:          nil,
-		workerContext:   globalWorkerContext, // Use package-level singleton
-		resourceManager: resource.NewResourceManager(),
-		actorManager:    actor.NewActorManager(),
-	}, nil
+	nr := &NativeRuntime{
+		opts:          opts,
+		handle:        nil,
+		workerContext: globalWorkerContext, // Use package-level singleton
+		actorManager:  actor.NewActorManager(),
+	}
+	nr.resourceManager = resource.NewResourceManager(
+		resource.WithResourceFetcher(nr.fetchWorkerResourceIds),
+	)
+	return nr, nil
+}
+
+// fetchWorkerResourceIds queries the C++ CoreWorker via CNativeRuntime_GetResourceIds
+// (through GetResourceIds) and converts the result into resource name -> ID strings.
+func (nr *NativeRuntime) fetchWorkerResourceIds(_ ids.UniqueID) map[string][]string {
+	raw := nr.GetResourceIds()
+	if len(raw) == 0 {
+		return nil
+	}
+	result := make(map[string][]string, len(raw))
+	for name, values := range raw {
+		idStrs := make([]string, 0, len(values))
+		for _, v := range values {
+			idStrs = append(idStrs, strconv.FormatInt(v.ResourceID, 10))
+		}
+		result[name] = idStrs
+	}
+	return result
 }
 
 // Start starts the native runtime.

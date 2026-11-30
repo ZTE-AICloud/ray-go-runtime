@@ -683,11 +683,7 @@ func writePythonJSON(buf *bytes.Buffer, v interface{}) error {
 		if math.IsNaN(val) || math.IsInf(val, 0) {
 			return fmt.Errorf("non-finite float %v not supported in launch config hash", val)
 		}
-		s := strconv.FormatFloat(val, 'g', -1, 64)
-		if !strings.ContainsAny(s, ".eE") {
-			s += ".0"
-		}
-		buf.WriteString(s)
+		buf.WriteString(formatPythonFloat(val))
 	case float32:
 		return writePythonJSON(buf, float64(val))
 	case []interface{}:
@@ -771,7 +767,7 @@ func writePythonJSONString(buf *bytes.Buffer, s string) {
 		default:
 			if r < 0x20 {
 				fmt.Fprintf(buf, `\u%04x`, r)
-			} else if r <= 0x7f {
+			} else if r < 0x7f {
 				buf.WriteByte(byte(r))
 			} else if r <= 0xffff {
 				fmt.Fprintf(buf, `\u%04x`, r)
@@ -782,6 +778,27 @@ func writePythonJSONString(buf *bytes.Buffer, s string) {
 		}
 	}
 	buf.WriteByte('"')
+}
+
+// formatPythonFloat matches Python's float.__repr__ / json.dumps formatting:
+// fixed-point for 0 and [1e-4, 1e16) (with ".0" for whole numbers), and
+// scientific notation outside that range.
+func formatPythonFloat(val float64) string {
+	if val == 0 {
+		if math.Signbit(val) {
+			return "-0.0"
+		}
+		return "0.0"
+	}
+	abs := math.Abs(val)
+	if abs >= 1e-4 && abs < 1e16 {
+		s := strconv.FormatFloat(val, 'f', -1, 64)
+		if !strings.Contains(s, ".") {
+			s += ".0"
+		}
+		return s
+	}
+	return strconv.FormatFloat(val, 'e', -1, 64)
 }
 
 // GetMaxNumWorkerNodes returns the configured max number of worker nodes, nil

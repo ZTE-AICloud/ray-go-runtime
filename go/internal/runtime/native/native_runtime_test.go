@@ -18,11 +18,14 @@ package native
 
 import (
 	"errors"
+	"reflect"
 	"sync"
 	"testing"
 
 	xerrors "github.com/ray-project/ray/go/internal/errors"
 	"github.com/ray-project/ray/go/internal/runtime/base"
+	"github.com/ray-project/ray/go/internal/runtime/resource"
+	"github.com/ray-project/ray/go/pkg/ids"
 	"github.com/ray-project/ray/go/pkg/options"
 )
 
@@ -181,5 +184,37 @@ func TestNativeRuntime_FactoryPattern(t *testing.T) {
 	// Cleanup - only shutdown if runtime is not nil.
 	if runtime != nil {
 		_ = runtime.Shutdown()
+	}
+}
+
+func TestNativeRuntime_ResourceManagerFetcherAndGpuIds(t *testing.T) {
+	nr, err := NewNativeRuntime(base.InitializeOptions{
+		WorkerType: options.WorkerTypeWorker,
+	})
+	if err != nil {
+		t.Fatalf("NewNativeRuntime() error = %v", err)
+	}
+
+	rm, ok := nr.resourceManager.(*resource.ResourceManagerImpl)
+	if !ok {
+		t.Fatalf("expected *resource.ResourceManagerImpl, got %T", nr.resourceManager)
+	}
+
+	// Verify the default fetcher wired by NewNativeRuntime does not panic
+	// before CoreWorker handle initialization and returns empty map.
+	wid := ids.NewUniqueID()
+	if got := rm.GetWorkerResourceIds(wid); len(got) != 0 {
+		t.Fatalf("expected empty resources before handle init, got %v", got)
+	}
+
+	// Verify installing a fetcher returning GPU IDs surfaces non-empty GPU IDs
+	// through ResourceManagerImpl (same path used by NativeRuntime.GetGpuIds).
+	rm.SetResourceFetcher(func(_ ids.UniqueID) map[string][]string {
+		return map[string][]string{"GPU": {"0", "2"}}
+	})
+	got := rm.GetWorkerResourceIds(wid)
+	want := map[string][]string{"GPU": {"0", "2"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("GetWorkerResourceIds() = %v, want %v", got, want)
 	}
 }
