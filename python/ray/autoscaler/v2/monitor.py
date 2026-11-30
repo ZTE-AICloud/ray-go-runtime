@@ -41,7 +41,10 @@ from ray.autoscaler._private.constants import (
     AUTOSCALER_UPDATE_INTERVAL_S,
 )
 from ray.autoscaler._private.prom_metrics import AutoscalerPrometheusMetrics
-from ray.autoscaler.v2.autoscaler import Autoscaler
+from ray.autoscaler.v2.autoscaler import (
+    Autoscaler,
+    _seconds_since_last_reconcile_success,
+)
 from ray.autoscaler.v2.event_logger import AutoscalerEventLogger
 from ray.autoscaler.v2.instance_manager.config import (
     FileConfigReader,
@@ -128,6 +131,11 @@ class AutoscalerMonitor:
 
         prom_metrics = AutoscalerPrometheusMetrics(session_name=self._session_name)
         self.metric_reporter = AutoscalerMetricsReporter(prom_metrics)
+
+        if prometheus_client:
+            prom_metrics.last_reconcile_success_age.set_function(
+                _seconds_since_last_reconcile_success
+            )
 
         if monitor_ip and prometheus_client:
             # If monitor_ip wasn't passed in, then don't attempt to start the

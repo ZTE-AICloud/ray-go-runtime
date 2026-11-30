@@ -17,6 +17,7 @@ package v2
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/ray-project/ray/go/internal/autoscaler"
@@ -402,4 +403,44 @@ func TestSyncProviderLaunchConfigHashes(t *testing.T) {
 	expected := asConfig.GetNodeTypeConfigs()["local.cluster.node"].LaunchConfigHash
 	assert.NotEmpty(t, expected)
 	assert.Equal(t, expected, provider.received["local.cluster.node"])
+}
+
+func TestAutoscalerLastReconcileSuccessAge(t *testing.T) {
+	as := &Autoscaler{
+		gcsClient:     newFakeGcsReply(1),
+		configReader:  &fakeConfigReader{config: &instance_manager.AutoscalingConfig{}},
+		cloudProvider: &fakeCloudProvider{},
+		reconciler: &fakeReconciler{
+			returnState: &proto.AutoscalingState{LastSeenClusterResourceStateVersion: 1},
+		},
+	}
+
+	assert.True(t, math.IsInf(as.SecondsSinceLastReconcileSuccess(), 1))
+
+	promMetrics, err := autoscaler.NewAutoscalerPrometheusMetrics("test-session")
+	assert.NoError(t, err)
+	promMetrics.RegisterLastReconcileSuccessAge(as.SecondsSinceLastReconcileSuccess)
+
+	state, err := as.UpdateAutoscalingState()
+	assert.NoError(t, err)
+	assert.NotNil(t, state)
+
+	age := as.SecondsSinceLastReconcileSuccess()
+	assert.False(t, math.IsInf(age, 1))
+	assert.GreaterOrEqual(t, age, 0.0)
+	assert.Less(t, age, 10.0)
+
+	families, err := promMetrics.Registry.Gather()
+	assert.NoError(t, err)
+	found := false
+	for _, mf := range families {
+		if mf.GetName() == "autoscaler_last_reconcile_success_age" {
+			found = true
+			assert.Len(t, mf.GetMetric(), 1)
+			v := mf.GetMetric()[0].GetGauge().GetValue()
+			assert.False(t, math.IsInf(v, 1))
+			assert.GreaterOrEqual(t, v, 0.0)
+		}
+	}
+	assert.True(t, found, "autoscaler_last_reconcile_success_age metric not found in registry")
 }

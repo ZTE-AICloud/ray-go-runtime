@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"runtime/debug"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -226,6 +228,15 @@ func NewAutoscalerMonitor(address string, configReader instance_manager.IConfigR
 	}
 	monitor.metricReporter = metricsReporter
 
+	var autoscalerRef atomic.Pointer[Autoscaler]
+	promMetrics.RegisterLastReconcileSuccessAge(func() float64 {
+		as := autoscalerRef.Load()
+		if as == nil {
+			return math.Inf(1)
+		}
+		return as.SecondsSinceLastReconcileSuccess()
+	})
+
 	// Start the Prometheus HTTP server.
 	if monitorIP != "" {
 		log.Log.V(1).Info(fmt.Sprintf("Starting autoscaler metrics server on port %d", constant.AUTOSCALER_METRIC_PORT))
@@ -295,6 +306,7 @@ func NewAutoscalerMonitor(address string, configReader instance_manager.IConfigR
 	if err != nil {
 		return nil, err
 	}
+	autoscalerRef.Store(monitor.autoscaler)
 
 	monitor.configReader = configReader
 	monitor.logDir = logDir

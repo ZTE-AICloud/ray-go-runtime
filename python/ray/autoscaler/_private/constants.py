@@ -134,9 +134,12 @@ RAY_PROCESSES = [
     ["raylet", True],
     ["plasma_store", True],
     ["monitor.py", False],
+    ["raygo monitor", False],
     ["ray.util.client.server", False],
     ["default_worker.py", False],  # Python worker.
     ["setup_worker.py", False],  # Python environment setup worker.
+    ["raygo defaultworker", False],  # Go worker.
+    ["raygo setup_worker", False],  # Go environment setup worker.
     ["fork_server.py", False],  # Python worker fork server.
     # For mac osx, setproctitle doesn't change the process name returned
     # by psutil but only cmdline.
@@ -146,6 +149,10 @@ RAY_PROCESSES = [
     ],  # Python worker. TODO(mehrdadn): Fix for Windows
     ["io.ray.runtime.runner.worker.DefaultWorker", False],  # Java worker.
     ["log_monitor.py", False],
+    ["raygo log-monitor", False],
+    # C++ log monitor binary (RAY_ENABLE_CPP_LOG_MONITOR). Match the relative
+    # path rather than bare "log_monitor" so unrelated processes are not killed.
+    [os.path.join("log_monitor", "log_monitor"), False],
     [AGENT_PROCESS_TYPE_DASHBOARD_AGENT, False],
     [os.path.join("dashboard", "dashboard.py"), False],
     # Go dashboard agent and head. The head entry keeps a trailing space so the
@@ -153,6 +160,7 @@ RAY_PROCESSES = [
     ["raygo dashboard-agent", False],
     ["raygo dashboard ", False],
     [AGENT_PROCESS_TYPE_RUNTIME_ENV_AGENT, False],
+    ["raygo runtime-env-agent", False],
     # On Windows, setproctitle does not change the process name or command line
     # visible to psutil, so the "ray::DashboardAgent" / "ray::RuntimeEnvAgent"
     # keywords above will never match. Add fallback entries that match the

@@ -512,3 +512,23 @@ func NewAutoscalerPrometheusMetrics(sessionName string, opts ...MetricsOption) (
 
 	return metrics, nil
 }
+
+// RegisterLastReconcileSuccessAge registers the autoscaler_last_reconcile_success_age
+// GaugeFunc whose callback recomputes seconds elapsed since the last successful
+// reconcile round on every /metrics scrape (matching Python prom_metrics.py).
+func (m *AutoscalerPrometheusMetrics) RegisterLastReconcileSuccessAge(fn func() float64) {
+	if m == nil || m.Registry == nil || fn == nil {
+		return
+	}
+	gauge := prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{
+			Namespace: "autoscaler",
+			Name:      "last_reconcile_success_age",
+			Help:      "Seconds since the last successful autoscaler reconcile round.",
+		},
+		fn,
+	)
+	if err := m.Registry.Register(gauge); err != nil {
+		log.Log.Error(err, "Warning: failed to register last_reconcile_success_age")
+	}
+}

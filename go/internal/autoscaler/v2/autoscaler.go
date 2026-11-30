@@ -17,8 +17,10 @@ package v2
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ray-project/ray/go/internal/autoscaler"
@@ -64,14 +66,28 @@ const clusterResourceStateTimeoutS = 10 * time.Second
 // UpdateAutoscalingState collects the current cluster state and drives one
 // reconciliation.
 type Autoscaler struct {
-	gcsClient             gcs.Client
-	configReader          instance_manager.IConfigReader
-	cloudProvider         autoscaler.ICloudInstanceProvider
-	reconciler            IReconciler
-	rayStopper            *subscribers.RayStopper           // Ray-stop subscriber, created and registered by NewAutoscaler
-	rayInstaller          *subscribers.ThreadedRayInstaller // Ray-install subscriber, created and registered by NewAutoscaler
-	rayStopErrorsQueue    chan error
-	rayInstallErrorsQueue chan error
+	gcsClient              gcs.Client
+	configReader           instance_manager.IConfigReader
+	cloudProvider          autoscaler.ICloudInstanceProvider
+	reconciler             IReconciler
+	rayStopper             *subscribers.RayStopper           // Ray-stop subscriber, created and registered by NewAutoscaler
+	rayInstaller           *subscribers.ThreadedRayInstaller // Ray-install subscriber, created and registered by NewAutoscaler
+	rayStopErrorsQueue     chan error
+	rayInstallErrorsQueue  chan error
+	lastReconcileSuccessNs atomic.Int64
+}
+
+// SecondsSinceLastReconcileSuccess returns the elapsed seconds since the last
+// successful reconcile round, or +Inf if no round has succeeded yet.
+func (a *Autoscaler) SecondsSinceLastReconcileSuccess() float64 {
+	if a == nil {
+		return math.Inf(1)
+	}
+	ts := a.lastReconcileSuccessNs.Load()
+	if ts == 0 {
+		return math.Inf(1)
+	}
+	return time.Since(time.Unix(0, ts)).Seconds()
 }
 
 // NewAutoscaler assembles all the long-lived collaborators and creates the Autoscaler.
@@ -322,6 +338,9 @@ func (a *Autoscaler) UpdateAutoscalingState() (*proto.AutoscalingState, error) {
 		// Other errors are only logged; skip this round and retry the next one.
 		log.Log.Error(err, "Failed to update autoscaling state.")
 		return nil, nil
+	}
+	if state != nil {
+		a.lastReconcileSuccessNs.Store(time.Now().UnixNano())
 	}
 	return state, nil
 }

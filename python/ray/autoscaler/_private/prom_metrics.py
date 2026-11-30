@@ -277,6 +277,13 @@ try:
                 namespace="autoscaler",
                 registry=self.registry,
             )
+            # Time elapsed since the last successful autoscaler reconcile round.
+            self.last_reconcile_success_age: Gauge = Gauge(
+                "last_reconcile_success_age",
+                "Seconds since the last successful autoscaler reconcile round.",
+                namespace="autoscaler",
+                registry=self.registry,
+            )
 
         @property
         def session_name(self):
