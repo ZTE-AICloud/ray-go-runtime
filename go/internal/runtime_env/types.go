@@ -63,13 +63,13 @@ const (
 // RayCommit is the Ray commit hash injected at build time via go/pkg/version
 // (empty when the binary was built without a commit stamp). It can be
 // overridden through the RAY_COMMIT environment variable.
-var RayCommit = defaultRayCommit()
+var RayCommit = normalizeRayCommit(version.RayCommit)
 
-func defaultRayCommit() string {
-	if version.RayCommit == "" || version.RayCommit == "{{RAY_COMMIT_SHA}}" {
+func normalizeRayCommit(commit string) string {
+	if commit == "" || commit == "{{RAY_COMMIT_SHA}}" {
 		return ""
 	}
-	return version.RayCommit
+	return commit
 }
 
 // ImageURICompatibleKeys lists the fields compatible with image_uri.

@@ -252,6 +252,7 @@ func TestTaskEventsHeadReconcileDeadWorkerAndJob(t *testing.T) {
 	})
 
 	exitDetail := "worker crashed with SIGKILL"
+	exitType := proto.WorkerExitType_NODE_OUT_OF_MEMORY
 	workerEndMs := uint64(1700000025000) // 5s before baseNow (past 1s worker grace)
 	fakeClient := &fakeGCSReconcileClient{
 		jobs: []*proto.JobTableData{
@@ -265,6 +266,7 @@ func TestTaskEventsHeadReconcileDeadWorkerAndJob(t *testing.T) {
 				WorkerAddress: &proto.Address{WorkerId: workerDead},
 				Timestamp:     1700000025, // seconds
 				EndTimeMs:     workerEndMs,
+				ExitType:      &exitType,
 				ExitDetail:    &exitDetail,
 			},
 			{
@@ -296,7 +298,7 @@ func TestTaskEventsHeadReconcileDeadWorkerAndJob(t *testing.T) {
 	if ts := byName["dead_worker_task"].GetStateUpdates().GetStateTsNs()[int32(proto.TaskStatus_FAILED)]; ts != int64(workerEndMs)*int64(time.Millisecond) {
 		t.Errorf("dead_worker_task FAILED ts = %d, want %d", ts, int64(workerEndMs)*int64(time.Millisecond))
 	}
-	if msg := byName["dead_worker_task"].GetStateUpdates().GetErrorInfo().GetErrorMessage(); msg != "Worker running the task (776f726b65722d64656164) died with exit_type: SYSTEM_ERROR with error_message: "+exitDetail {
+	if msg := byName["dead_worker_task"].GetStateUpdates().GetErrorInfo().GetErrorMessage(); msg != "Worker running the task (776f726b65722d64656164) died with exit_type: 4 with error_message: "+exitDetail {
 		t.Errorf("dead_worker_task error = %q", msg)
 	}
 	if got := latestStateName(byName["dead_job_task"]); got != "FAILED" {

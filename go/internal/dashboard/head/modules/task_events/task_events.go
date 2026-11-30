@@ -234,8 +234,8 @@ func (h *TaskEventsHead) ReconcileOnce(ctx context.Context) {
 			if tsNs <= 0 {
 				tsNs = now.UnixNano()
 			}
-			msg := fmt.Sprintf("Worker running the task (%s) died with exit_type: %s with error_message: %s",
-				hex.EncodeToString(workerID), worker.GetExitType().String(), worker.GetExitDetail())
+			msg := fmt.Sprintf("Worker running the task (%s) died with exit_type: %d with error_message: %s",
+				hex.EncodeToString(workerID), int32(worker.GetExitType()), worker.GetExitDetail())
 			deadWorkers[string(workerID)] = DeadWorkerInfo{TsNs: tsNs, ErrMsg: msg}
 		}
 		if n := h.store.MarkWorkersTasksFailed(deadWorkers); n > 0 {

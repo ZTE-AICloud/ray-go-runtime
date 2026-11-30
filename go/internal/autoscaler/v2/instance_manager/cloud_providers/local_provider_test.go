@@ -251,16 +251,29 @@ func TestLocalStatePath_MatchesPythonTempDirResolution(t *testing.T) {
 }
 
 func TestLocalProvider_LaunchConfigHashStamping(t *testing.T) {
-	provider := newLocalProviderForTest(t, "127.0.0.2")
-	provider.SetLaunchConfigHashes(map[string]string{
+	provider := newLocalProviderForTest(t, "127.0.0.2", "127.0.0.3")
+	hashes := map[string]string{
 		"local.cluster.node": "hash-abc123",
-	})
+	}
+	provider.SetLaunchConfigHashes(hashes)
+	// Mutating caller map after SetLaunchConfigHashes must not affect provider.
+	hashes["local.cluster.node"] = "mutated"
+
 	assert.NoError(t, provider.Launch(map[string]int{"local.cluster.node": 1}, "req-hash-1"))
+
+	// Update hash and launch second worker.
+	provider.SetLaunchConfigHashes(map[string]string{
+		"local.cluster.node": "hash-def456",
+	})
+	assert.NoError(t, provider.Launch(map[string]int{"local.cluster.node": 1}, "req-hash-2"))
 
 	instances, err := provider.GetNonTerminated()
 	assert.NoError(t, err)
-	assert.Len(t, instances, 1)
+	assert.Len(t, instances, 2)
+	gotHashes := make(map[string]bool, 2)
 	for _, inst := range instances {
-		assert.Equal(t, "hash-abc123", inst.LaunchConfigHash)
+		gotHashes[inst.LaunchConfigHash] = true
 	}
+	assert.True(t, gotHashes["hash-abc123"])
+	assert.True(t, gotHashes["hash-def456"])
 }

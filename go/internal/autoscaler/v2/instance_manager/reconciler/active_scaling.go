@@ -293,16 +293,17 @@ func (r *Reconciler) scaleCluster(
 		if nodeId := imInstance.GetNodeId(); nodeId != "" {
 			rayNode = rayNodesById[nodeId]
 		}
+		cloudInstanceID := imInstance.GetCloudInstanceId()
 		launchHash := imInstance.GetLaunchConfigHash()
-		if launchHash == "" && nonTerminatedCloudInstances != nil {
-			if ci, ok := nonTerminatedCloudInstances[imInstance.GetCloudInstanceId()]; ok {
+		if launchHash == "" && cloudInstanceID != "" && nonTerminatedCloudInstances != nil {
+			if ci, ok := nonTerminatedCloudInstances[cloudInstanceID]; ok {
 				launchHash = ci.LaunchConfigHash
 			}
 		}
 		autoscalerInstances = append(autoscalerInstances, &scheduler.AutoscalerInstance{
 			RayNode:          rayNode,
 			IMInstance:       imInstance,
-			CloudInstanceID:  imInstance.GetCloudInstanceId(),
+			CloudInstanceID:  cloudInstanceID,
 			LaunchConfigHash: launchHash,
 		})
 	}

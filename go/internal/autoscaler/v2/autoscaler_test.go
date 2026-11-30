@@ -374,3 +374,32 @@ func TestHeadNodeIPFromGcsAddress(t *testing.T) {
 	assert.Equal(t, "10.0.0.1", headNodeIPFromGcsAddress("10.0.0.1"))
 	assert.Equal(t, "::1", headNodeIPFromGcsAddress("[::1]:6379"))
 }
+
+type fakeHashAwareProvider struct {
+	fakeCloudProvider
+	received map[string]string
+}
+
+func (f *fakeHashAwareProvider) SetLaunchConfigHashes(hashes map[string]string) {
+	f.received = hashes
+}
+
+func TestSyncProviderLaunchConfigHashes(t *testing.T) {
+	asConfig, err := instance_manager.NewAutoscalingConfig(map[string]interface{}{
+		"provider": map[string]interface{}{
+			"type":       "local",
+			"head_ip":    "127.0.0.1",
+			"worker_ips": []interface{}{"127.0.0.2"},
+		},
+		"head_node_type": "local.cluster.node",
+		"max_workers":    1,
+	}, true)
+	assert.NoError(t, err)
+
+	provider := &fakeHashAwareProvider{}
+	syncProviderLaunchConfigHashes(provider, asConfig)
+
+	expected := asConfig.GetNodeTypeConfigs()["local.cluster.node"].LaunchConfigHash
+	assert.NotEmpty(t, expected)
+	assert.Equal(t, expected, provider.received["local.cluster.node"])
+}

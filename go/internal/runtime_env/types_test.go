@@ -129,3 +129,9 @@ func TestRuntimeEnvOptionsStruct(t *testing.T) {
 	assert.Equal(t, "/workspace", opts.WorkingDir)
 	assert.True(t, opts.Validate)
 }
+
+func TestNormalizeRayCommit(t *testing.T) {
+	assert.Equal(t, "", normalizeRayCommit(""))
+	assert.Equal(t, "", normalizeRayCommit("{{RAY_COMMIT_SHA}}"))
+	assert.Equal(t, "abc123def456", normalizeRayCommit("abc123def456"))
+}

@@ -236,7 +236,7 @@ func containsString(list []string, target string) bool {
 // It natively implements ICloudInstanceProvider: on the Python side the v1
 // LocalNodeProvider is wrapped in a NodeProviderAdapter, but with only the
 // local provider to support, the adapter layer (batched launch executors,
-// launch config hash, v1 tag protocol) is unnecessary, so the state file is
+// v1 tag protocol) is unnecessary, so the state file is
 // managed directly (see go/docs/autoscaler_v2_cloud_provider_implementation.md).
 type LocalProvider struct {
 	clusterName string

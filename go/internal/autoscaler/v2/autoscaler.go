@@ -105,6 +105,7 @@ func NewAutoscaler(
 	if err != nil {
 		return nil, fmt.Errorf("failed to init cloud instance provider: %w", err)
 	}
+	syncProviderLaunchConfigHashes(cloudProvider, config)
 
 	// Create the subscriber error queues (written by RayStopper/ThreadedRayInstaller,
 	// drained by the Autoscaler every round). Corresponds to the Python __init__
@@ -206,7 +207,6 @@ func initCloudInstanceProvider(
 		if err := localProvider.RecordLocalHeadStateIfNeeded(); err != nil {
 			return nil, fmt.Errorf("failed to record local head state: %w", err)
 		}
-		syncProviderLaunchConfigHashes(localProvider, config)
 		return localProvider, nil
 
 	default:

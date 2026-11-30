@@ -2017,3 +2017,58 @@ func TestGetNodesWithResourceAvailabilities(t *testing.T) {
 	toLaunch, _ = getNodesFor([]map[string]float64{{"CPU": 1, "GPU": 1}}, map[string]float64{})
 	assert.Equal(t, map[string]int{"type_gpu4": 1}, toLaunch)
 }
+
+func TestAutoscalerInstanceLaunchConfigHashFallback(t *testing.T) {
+	sched := NewResourceDemandScheduler(nil)
+	nodeTypeConfigs := map[string]*instance_manager.NodeTypeConfig{
+		"head": {
+			Name:             "head",
+			MaxWorkerNodes:   1,
+			Resources:        map[string]float64{"CPU": 1},
+			LaunchConfigHash: "head-hash",
+		},
+		"worker": {
+			Name:             "worker",
+			MinWorkerNodes:   0,
+			MaxWorkerNodes:   5,
+			Resources:        map[string]float64{"CPU": 2},
+			LaunchConfigHash: "new-hash",
+		},
+	}
+
+	imRunningOutdated := makeIMInstance("worker", proto.Instance_RAY_RUNNING, "i-run-old")
+	imRunningOutdated.NodeKind = proto.NodeKind_WORKER
+	imRunningMatched := makeIMInstance("worker", proto.Instance_RAY_RUNNING, "i-run-ok")
+	imRunningMatched.NodeKind = proto.NodeKind_WORKER
+	imPendingOutdated := makeIMInstance("worker", proto.Instance_ALLOCATED, "i-pend-old")
+	imPendingOutdated.NodeKind = proto.NodeKind_WORKER
+
+	reply := sched.Schedule(&SchedulingRequest{
+		NodeTypeConfigs: nodeTypeConfigs,
+		CurrentInstances: []*AutoscalerInstance{
+			{
+				IMInstance:       imRunningOutdated,
+				RayNode:          makeRayNodeState("n-old", "worker", map[string]float64{"CPU": 2}, map[string]float64{"CPU": 2}, 0, nil),
+				LaunchConfigHash: "old-hash",
+			},
+			{
+				IMInstance:       imRunningMatched,
+				RayNode:          makeRayNodeState("n-ok", "worker", map[string]float64{"CPU": 2}, map[string]float64{"CPU": 2}, 0, nil),
+				LaunchConfigHash: "new-hash",
+			},
+			{
+				IMInstance:       imPendingOutdated,
+				LaunchConfigHash: "old-hash",
+			},
+		},
+		DisableLaunchConfigCheck: false,
+	})
+
+	terminated := make(map[string]proto.TerminationRequest_Cause)
+	for _, tr := range reply.ToTerminate {
+		terminated[tr.InstanceId] = tr.Cause
+	}
+	assert.Equal(t, proto.TerminationRequest_OUTDATED, terminated["i-run-old"])
+	assert.Equal(t, proto.TerminationRequest_OUTDATED, terminated["i-pend-old"])
+	assert.NotContains(t, terminated, "i-run-ok")
+}
