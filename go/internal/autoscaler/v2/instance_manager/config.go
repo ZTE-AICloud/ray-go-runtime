@@ -680,10 +680,16 @@ func writePythonJSON(buf *bytes.Buffer, v interface{}) error {
 	case uint64:
 		buf.WriteString(strconv.FormatUint(val, 10))
 	case float64:
-		if math.IsNaN(val) || math.IsInf(val, 0) {
-			return fmt.Errorf("non-finite float %v not supported in launch config hash", val)
+		switch {
+		case math.IsNaN(val):
+			buf.WriteString("NaN")
+		case math.IsInf(val, 1):
+			buf.WriteString("Infinity")
+		case math.IsInf(val, -1):
+			buf.WriteString("-Infinity")
+		default:
+			buf.WriteString(formatPythonFloat(val))
 		}
-		buf.WriteString(formatPythonFloat(val))
 	case float32:
 		return writePythonJSON(buf, float64(val))
 	case []interface{}:

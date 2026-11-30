@@ -41,6 +41,15 @@ type CloudInstance struct {
 	IsRunning bool
 	// RequestId is the ID of the request that created the instance.
 	RequestId string
+	// LaunchConfigHash is the hash of the node's launch config recorded by the
+	// cloud provider (e.g. ray-launch-config tag / pod label), if available.
+	LaunchConfigHash string
+}
+
+// LaunchConfigHashAware is an optional interface implemented by cloud
+// providers that stamp launch config hashes onto newly launched instances.
+type LaunchConfigHashAware interface {
+	SetLaunchConfigHashes(hashes map[string]string)
 }
 
 // ICloudInstanceProvider is the cloud instance provider interface.

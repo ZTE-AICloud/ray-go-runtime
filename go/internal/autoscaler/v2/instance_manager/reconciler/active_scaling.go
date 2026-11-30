@@ -264,6 +264,7 @@ func warnStuckInstances(
 func (r *Reconciler) scaleCluster(
 	autoscalingState *proto.AutoscalingState,
 	rayState *proto.ClusterResourceState,
+	nonTerminatedCloudInstances map[string]autoscaler.CloudInstance,
 	asConfig *instance_manager.AutoscalingConfig,
 ) {
 	// Get the current instance state.
@@ -292,10 +293,17 @@ func (r *Reconciler) scaleCluster(
 		if nodeId := imInstance.GetNodeId(); nodeId != "" {
 			rayNode = rayNodesById[nodeId]
 		}
+		launchHash := imInstance.GetLaunchConfigHash()
+		if launchHash == "" && nonTerminatedCloudInstances != nil {
+			if ci, ok := nonTerminatedCloudInstances[imInstance.GetCloudInstanceId()]; ok {
+				launchHash = ci.LaunchConfigHash
+			}
+		}
 		autoscalerInstances = append(autoscalerInstances, &scheduler.AutoscalerInstance{
-			RayNode:         rayNode,
-			IMInstance:      imInstance,
-			CloudInstanceID: imInstance.GetCloudInstanceId(),
+			RayNode:          rayNode,
+			IMInstance:       imInstance,
+			CloudInstanceID:  imInstance.GetCloudInstanceId(),
+			LaunchConfigHash: launchHash,
 		})
 	}
 

@@ -90,6 +90,9 @@ type AutoscalerInstance struct {
 	RayNode *proto.NodeState
 	// IMInstance is the instance state in the instance manager.
 	IMInstance *proto.Instance
+	// LaunchConfigHash optionally carries the cloud provider's launch config
+	// hash when IMInstance.LaunchConfigHash is empty.
+	LaunchConfigHash string
 }
 
 // UtilizationScore is the node utilization score.

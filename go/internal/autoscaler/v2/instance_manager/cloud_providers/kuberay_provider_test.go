@@ -36,7 +36,7 @@ func TestKubeRayProviderGetLaunchAndTerminate(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/test-ns/pods":
 			_, _ = w.Write([]byte(`{"items":[
 				{"metadata":{"name":"ray-head-0","labels":{"ray.io/cluster":"rc1","ray.io/node-type":"head","ray.io/group":"headgroup"}},"status":{"phase":"Running"}},
-				{"metadata":{"name":"ray-wg1-0","labels":{"ray.io/cluster":"rc1","ray.io/node-type":"worker","ray.io/group":"wg1"}},"status":{"phase":"Running"}},
+				{"metadata":{"name":"ray-wg1-0","labels":{"ray.io/cluster":"rc1","ray.io/node-type":"worker","ray.io/group":"wg1","ray.io/launch-config-hash":"hash-wg1"}},"status":{"phase":"Running"}},
 				{"metadata":{"name":"ray-wg1-dead","labels":{"ray.io/cluster":"rc1","ray.io/node-type":"worker","ray.io/group":"wg1"}},"status":{"phase":"Succeeded"}}
 			]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/ray.io/v1/namespaces/test-ns/rayclusters/rc1":
@@ -79,6 +79,7 @@ func TestKubeRayProviderGetLaunchAndTerminate(t *testing.T) {
 	assert.Equal(t, proto.NodeKind_HEAD, instances["ray-head-0"].NodeKind)
 	assert.Equal(t, proto.NodeKind_WORKER, instances["ray-wg1-0"].NodeKind)
 	assert.Equal(t, "wg1", instances["ray-wg1-0"].NodeType)
+	assert.Equal(t, "hash-wg1", instances["ray-wg1-0"].LaunchConfigHash)
 
 	// Launch 2 more wg1 workers (1 -> 3).
 	require.NoError(t, p.Launch(map[string]int{"wg1": 2}, "req-launch-1"))

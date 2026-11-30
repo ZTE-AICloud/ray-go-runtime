@@ -40,10 +40,11 @@ const (
 	k8sSACAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	k8sSANamespace = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
-	kubeRayLabelCluster  = "ray.io/cluster"
-	kubeRayLabelNodeKind = "ray.io/node-type"
-	kubeRayLabelGroup    = "ray.io/group"
-	kubeRayHeadGroup     = "headgroup"
+	kubeRayLabelCluster      = "ray.io/cluster"
+	kubeRayLabelNodeKind     = "ray.io/node-type"
+	kubeRayLabelGroup        = "ray.io/group"
+	kubeRayLabelLaunchConfig = "ray.io/launch-config-hash"
+	kubeRayHeadGroup         = "headgroup"
 )
 
 type kubeRayCluster struct {
@@ -71,6 +72,7 @@ type kubeRayPod struct {
 		Name              string            `json:"name"`
 		Namespace         string            `json:"namespace"`
 		Labels            map[string]string `json:"labels"`
+		Annotations       map[string]string `json:"annotations"`
 		DeletionTimestamp string            `json:"deletionTimestamp"`
 	} `json:"metadata"`
 	Status struct {
@@ -270,11 +272,16 @@ func (p *KubeRayProvider) GetNonTerminated() (map[string]autoscaler.CloudInstanc
 		if nodeType == "" && kind == proto.NodeKind_HEAD {
 			nodeType = kubeRayHeadGroup
 		}
+		launchHash := pod.Metadata.Labels[kubeRayLabelLaunchConfig]
+		if launchHash == "" {
+			launchHash = pod.Metadata.Annotations[kubeRayLabelLaunchConfig]
+		}
 		out[pod.Metadata.Name] = autoscaler.CloudInstance{
-			CloudInstanceId: pod.Metadata.Name,
-			NodeKind:        kind,
-			NodeType:        nodeType,
-			IsRunning:       pod.Status.Phase == "Running",
+			CloudInstanceId:  pod.Metadata.Name,
+			NodeKind:         kind,
+			NodeType:         nodeType,
+			IsRunning:        pod.Status.Phase == "Running",
+			LaunchConfigHash: launchHash,
 		}
 	}
 	return out, nil

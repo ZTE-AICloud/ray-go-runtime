@@ -16,6 +16,7 @@ package instance_manager
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -201,6 +202,15 @@ func TestHashLaunchConfAndNodeTypeConfigs(t *testing.T) {
 	const wantPythonGolden = "5dr5sb6s5qjvhf7l1kisu4tsjpmsdhpgdibci7o839tvrut58asg"
 	if goldenHash != wantPythonGolden {
 		t.Errorf("hashLaunchConf golden mismatch:\n got: %s\nwant: %s", goldenHash, wantPythonGolden)
+	}
+
+	// Non-finite floats match Python json.dumps ([NaN, Infinity, -Infinity]).
+	nonFiniteHash := hashLaunchConf(map[string]interface{}{
+		"Vals": []interface{}{math.NaN(), math.Inf(1), math.Inf(-1)},
+	}, nil)
+	const wantNonFiniteGolden = "k5nati0no17rdjfske1tcq6chasvgfc1n38tvmim5m8s20oo0o60"
+	if nonFiniteHash != wantNonFiniteGolden {
+		t.Errorf("hashLaunchConf non-finite float golden mismatch:\n got: %s\nwant: %s", nonFiniteHash, wantNonFiniteGolden)
 	}
 
 	configs := map[string]interface{}{

@@ -249,3 +249,18 @@ func TestLocalStatePath_MatchesPythonTempDirResolution(t *testing.T) {
 	t.Setenv("RAY_TMPDIR", "/ray-tmp")
 	assert.Equal(t, filepath.Join("/ray-tmp", "cluster-c1.state"), localStatePath("c1"))
 }
+
+func TestLocalProvider_LaunchConfigHashStamping(t *testing.T) {
+	provider := newLocalProviderForTest(t, "127.0.0.2")
+	provider.SetLaunchConfigHashes(map[string]string{
+		"local.cluster.node": "hash-abc123",
+	})
+	assert.NoError(t, provider.Launch(map[string]int{"local.cluster.node": 1}, "req-hash-1"))
+
+	instances, err := provider.GetNonTerminated()
+	assert.NoError(t, err)
+	assert.Len(t, instances, 1)
+	for _, inst := range instances {
+		assert.Equal(t, "hash-abc123", inst.LaunchConfigHash)
+	}
+}

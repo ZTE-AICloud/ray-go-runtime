@@ -173,7 +173,7 @@ func (r *Reconciler) stepNext(
 	// handleStuckInstances handles the stuck instances.
 	r.handleStuckInstances(asConfig.GetInstanceReconcileConfig())
 	// scaleCluster scales the cluster per the scheduler decisions.
-	r.scaleCluster(autoscalingState, rayClusterResourceState, asConfig)
+	r.scaleCluster(autoscalingState, rayClusterResourceState, nonTerminatedCloudInstances, asConfig)
 
 	r.handleInstancesLaunch(asConfig)
 

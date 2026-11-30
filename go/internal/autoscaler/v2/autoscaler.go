@@ -206,6 +206,7 @@ func initCloudInstanceProvider(
 		if err := localProvider.RecordLocalHeadStateIfNeeded(); err != nil {
 			return nil, fmt.Errorf("failed to record local head state: %w", err)
 		}
+		syncProviderLaunchConfigHashes(localProvider, config)
 		return localProvider, nil
 
 	default:
@@ -222,8 +223,7 @@ func initCloudInstanceProvider(
 // subscriber and the Ray-install subscriber (nil when not registered) that
 // NewAutoscaler needs to finish the assembly.
 // The error queues are created and injected by NewAutoscaler;
-// RayStopper/ThreadedRayInstaller report Ray stop/install failures through them;
-// for the GCS DrainNodes call of the Ray stop path see the TODO in ray_stopper.go.
+// RayStopper/ThreadedRayInstaller report Ray stop/install failures through them.
 func initInstanceManager(
 	sessionName string,
 	cloudProvider autoscaler.ICloudInstanceProvider,
@@ -357,6 +357,7 @@ func (a *Autoscaler) updateAutoscalingState() (*proto.AutoscalingState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get cached autoscaling config: %w", err)
 	}
+	syncProviderLaunchConfigHashes(a.cloudProvider, autoscalingConfig)
 
 	// Fetch the non-terminated cloud instances and the asynchronous errors
 	// accumulated by the cloud provider.
@@ -389,4 +390,22 @@ func drainErrors(queue chan error) []error {
 			return errors
 		}
 	}
+}
+
+func syncProviderLaunchConfigHashes(provider autoscaler.ICloudInstanceProvider, cfg *instance_manager.AutoscalingConfig) {
+	if provider == nil || cfg == nil {
+		return
+	}
+	aware, ok := provider.(autoscaler.LaunchConfigHashAware)
+	if !ok {
+		return
+	}
+	nodeTypeConfigs := cfg.GetNodeTypeConfigs()
+	hashes := make(map[string]string, len(nodeTypeConfigs))
+	for nodeType, ntc := range nodeTypeConfigs {
+		if ntc != nil && ntc.LaunchConfigHash != "" {
+			hashes[nodeType] = ntc.LaunchConfigHash
+		}
+	}
+	aware.SetLaunchConfigHashes(hashes)
 }

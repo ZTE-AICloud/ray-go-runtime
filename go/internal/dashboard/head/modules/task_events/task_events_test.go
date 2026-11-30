@@ -296,11 +296,14 @@ func TestTaskEventsHeadReconcileDeadWorkerAndJob(t *testing.T) {
 	if ts := byName["dead_worker_task"].GetStateUpdates().GetStateTsNs()[int32(proto.TaskStatus_FAILED)]; ts != int64(workerEndMs)*int64(time.Millisecond) {
 		t.Errorf("dead_worker_task FAILED ts = %d, want %d", ts, int64(workerEndMs)*int64(time.Millisecond))
 	}
-	if msg := byName["dead_worker_task"].GetStateUpdates().GetErrorInfo().GetErrorMessage(); msg != exitDetail {
-		t.Errorf("dead_worker_task error = %q, want %q", msg, exitDetail)
+	if msg := byName["dead_worker_task"].GetStateUpdates().GetErrorInfo().GetErrorMessage(); msg != "Worker running the task (776f726b65722d64656164) died with exit_type: SYSTEM_ERROR with error_message: "+exitDetail {
+		t.Errorf("dead_worker_task error = %q", msg)
 	}
 	if got := latestStateName(byName["dead_job_task"]); got != "FAILED" {
 		t.Errorf("dead_job_task state = %s, want FAILED", got)
+	}
+	if msg := byName["dead_job_task"].GetStateUpdates().GetErrorInfo().GetErrorMessage(); msg != "Job finishes (6a6f622d64656164) as driver exits. Marking all non-terminal tasks as failed." {
+		t.Errorf("dead_job_task error = %q", msg)
 	}
 	if got := latestStateName(byName["recent_dead_job_task"]); got != "RUNNING" {
 		t.Errorf("recent_dead_job_task state = %s, want RUNNING (within grace period)", got)

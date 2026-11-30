@@ -44,6 +44,7 @@ const (
 	tagRayUserNodeType  = "ray-user-node-type"
 	tagRayNodeName      = "ray-node-name"
 	tagRayNodeStatus    = "ray-node-status"
+	tagRayLaunchConfig  = "ray-launch-config"
 	tagRayLaunchRequest = "ray-launch-request"
 
 	nodeKindTagHead   = "head"
@@ -242,9 +243,23 @@ type LocalProvider struct {
 	headIP      string
 	state       *ClusterState
 
-	mu       sync.Mutex
-	errors   []error
-	requests map[string]struct{} // launch request ids already applied
+	mu                 sync.Mutex
+	errors             []error
+	requests           map[string]struct{} // launch request ids already applied
+	launchConfigHashes map[string]string   // nodeType -> launch config hash
+}
+
+// SetLaunchConfigHashes updates the per-node-type launch config hashes stamped
+// onto newly launched nodes via tagRayLaunchConfig.
+func (p *LocalProvider) SetLaunchConfigHashes(hashes map[string]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.launchConfigHashes = make(map[string]string, len(hashes))
+	for k, v := range hashes {
+		if v != "" {
+			p.launchConfigHashes[k] = v
+		}
+	}
 }
 
 // NewLocalProvider creates the local provider from the provider config
@@ -314,11 +329,12 @@ func (p *LocalProvider) GetNonTerminated() (map[string]autoscaler.CloudInstance,
 			continue
 		}
 		instances[nodeIP] = autoscaler.CloudInstance{
-			CloudInstanceId: nodeIP,
-			NodeKind:        nodeKind,
-			NodeType:        info.Tags[tagRayUserNodeType],
-			IsRunning:       info.State == nodeStateRunning,
-			RequestId:       info.Tags[tagRayLaunchRequest],
+			CloudInstanceId:  nodeIP,
+			NodeKind:         nodeKind,
+			NodeType:         info.Tags[tagRayUserNodeType],
+			IsRunning:        info.State == nodeStateRunning,
+			RequestId:        info.Tags[tagRayLaunchRequest],
+			LaunchConfigHash: info.Tags[tagRayLaunchConfig],
 		}
 	}
 	return instances, nil
@@ -338,6 +354,10 @@ func (p *LocalProvider) Launch(shape map[string]int, requestId string) error {
 		return nil
 	}
 	p.requests[requestId] = struct{}{}
+	hashes := make(map[string]string, len(p.launchConfigHashes))
+	for k, v := range p.launchConfigHashes {
+		hashes[k] = v
+	}
 	p.mu.Unlock()
 
 	err := p.state.update(func(workers map[string]localNodeInfo) {
@@ -351,6 +371,9 @@ func (p *LocalProvider) Launch(shape map[string]int, requestId string) error {
 				tagRayNodeStatus:    statusUninitialized,
 				tagRayLaunchRequest: requestId,
 				tagRayUserNodeType:  nodeType,
+			}
+			if h := hashes[nodeType]; h != "" {
+				tags[tagRayLaunchConfig] = h
 			}
 			for nodeIP, info := range workers {
 				if count == 0 {
