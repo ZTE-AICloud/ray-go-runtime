@@ -61,6 +61,7 @@ var (
 	tempDir                  string
 	minimal                  bool
 	disableFrontend          bool
+	gcsIsPassive             bool
 	loggingLevel             string
 	loggingFormat            string
 	loggingFilename          string
@@ -108,6 +109,7 @@ func init() {
 	DashboardCmd.Flags().StringVar(&tempDir, "temp-dir", "", "The temporary directory.")
 	DashboardCmd.Flags().BoolVar(&minimal, "minimal", false, "Run a minimal dashboard (only usage stats).")
 	DashboardCmd.Flags().BoolVar(&disableFrontend, "disable-frontend", false, "Do not serve frontend HTML.")
+	DashboardCmd.Flags().BoolVar(&gcsIsPassive, "gcs-is-passive", false, "Whether GCS is starting in passive mode.")
 	// Default "info" aligns with ray_constants.LOGGER_LEVEL; runDashboard
 	// additionally falls back to the RAY_LOGGER_LEVEL env var when the flag is
 	// not explicitly set (mirroring the Python argparse default).
@@ -152,6 +154,9 @@ func runDashboard(ctx context.Context) error {
 	}
 	if disableFrontend {
 		cfg.ServeFrontend = false
+	}
+	if gcsIsPassive {
+		cfg.GCSIsPassive = true
 	}
 	disabled := disabledModules()
 	// Apply the logging configuration (level, file output with rotation) and

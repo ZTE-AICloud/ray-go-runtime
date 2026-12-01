@@ -231,8 +231,8 @@ func TestIntegrationRunContinuesAfterPublishFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("checkLogFilesAndPublishUpdates() error = %v", err)
 	}
-	if !published {
-		t.Fatal("expected published = true even when publisher returns error")
+	if published {
+		t.Fatal("expected published = false when publisher returns error so the loop sleeps instead of busy-looping")
 	}
 
 	appendLog(t, logPath, "two\n")
@@ -240,8 +240,18 @@ func TestIntegrationRunContinuesAfterPublishFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second checkLogFilesAndPublishUpdates() error = %v", err)
 	}
+	if published {
+		t.Fatal("expected second published = false while publisher still fails")
+	}
+
+	publisher.err = nil
+	appendLog(t, logPath, "three\n")
+	published, err = m.checkLogFilesAndPublishUpdates()
+	if err != nil {
+		t.Fatalf("third checkLogFilesAndPublishUpdates() error = %v", err)
+	}
 	if !published {
-		t.Fatal("expected second published = true after publish failure")
+		t.Fatal("expected third published = true after publisher recovers")
 	}
 }
 

@@ -149,6 +149,14 @@ func (im *InstanceManager) GetInstanceManagerState(request *proto.GetInstanceMan
 	}
 }
 
+// DeleteInstances deletes instance records from the underlying instance
+// storage. Subscribers are intentionally not notified because this is used to
+// reclaim terminal records that carry no outgoing status transition.
+// Corresponds to Python InstanceManager.delete_instances.
+func (im *InstanceManager) DeleteInstances(instanceIDs []string, expectedStorageVersion *int64) StoreStatus {
+	return im.instanceStorage.BatchDeleteInstances(instanceIDs, expectedStorageVersion)
+}
+
 // getUpdateIMStateReply builds an update reply.
 func getUpdateIMStateReply(statusCode proto.StatusCode, version int64, errorMessage string) *proto.UpdateInstanceManagerStateReply {
 	reply := &proto.UpdateInstanceManagerStateReply{

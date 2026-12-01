@@ -421,6 +421,11 @@ func (a *ActorCreationOptions) ConvertToActorCreationOptions() *submitter.ActorC
 		}
 	}
 
+	lifetime := a.Lifetime
+	if a.IsDetached && lifetime != submitter.ActorLifetimeDetached {
+		lifetime = submitter.ActorLifetimeDetached
+	}
+
 	actorOptions := &submitter.ActorCreationOptions{
 		Name:              a.Name,
 		Namespace:         a.Namespace,
@@ -428,7 +433,7 @@ func (a *ActorCreationOptions) ConvertToActorCreationOptions() *submitter.ActorC
 		MaxRestarts:       a.MaxRestarts,
 		MaxTaskRetries:    a.MaxTaskRetries,
 		MaxConcurrency:    a.MaxConcurrency,
-		Lifetime:          a.Lifetime,
+		Lifetime:          lifetime,
 		IsAsync:           a.IsAsync,
 		MaxPendingCalls:   a.MaxPendingCalls,
 		RuntimeEnv:        a.RuntimeEnv,

@@ -116,12 +116,14 @@ func NewMonitorV2Config(cmd *cobra.Command) (*MonitorV2Config, error) {
 	}
 	config.LoggingFormat = loggingFormat
 
-	// Parse the log file name.
+	// Parse the log file name. Preserve an explicitly empty --logging-filename=""
+	// value so callers can disable file logging; only apply the default when the
+	// flag was not explicitly set.
 	loggingFilename, err := cmd.Flags().GetString(constant.FlagsLoggingFilename)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get flag '%s': %w", constant.FlagsLoggingFilename, err)
 	}
-	if loggingFilename == "" {
+	if loggingFilename == "" && !cmd.Flags().Changed(constant.FlagsLoggingFilename) {
 		loggingFilename = common.MONITOR_LOG_FILE_NAME
 	}
 	config.LoggingFilename = loggingFilename

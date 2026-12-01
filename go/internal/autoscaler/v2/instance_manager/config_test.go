@@ -648,3 +648,26 @@ func BenchmarkReadOnlyProviderConfigReader_Refresh(b *testing.B) {
 		}
 	}
 }
+
+func TestNewInstanceReconcileConfig_DefaultsAndEnvOverrides(t *testing.T) {
+	t.Setenv("RAY_AUTOSCALER_RECONCILE_ALLOCATE_STATUS_TIMEOUT_S", "")
+	t.Setenv("RAY_AUTOSCALER_RECONCILE_TERMINATED_INSTANCE_GC_RETENTION_S", "")
+
+	cfg := NewInstanceReconcileConfig()
+	if cfg.AllocateStatusTimeoutS != 3600 {
+		t.Errorf("AllocateStatusTimeoutS = %d, want 3600", cfg.AllocateStatusTimeoutS)
+	}
+	if cfg.TerminatedInstanceGCRetentionS != 24*60*60 {
+		t.Errorf("TerminatedInstanceGCRetentionS = %d, want %d", cfg.TerminatedInstanceGCRetentionS, 24*60*60)
+	}
+
+	t.Setenv("RAY_AUTOSCALER_RECONCILE_ALLOCATE_STATUS_TIMEOUT_S", "1200")
+	t.Setenv("RAY_AUTOSCALER_RECONCILE_TERMINATED_INSTANCE_GC_RETENTION_S", "600")
+	overrideCfg := NewInstanceReconcileConfig()
+	if overrideCfg.AllocateStatusTimeoutS != 1200 {
+		t.Errorf("AllocateStatusTimeoutS override = %d, want 1200", overrideCfg.AllocateStatusTimeoutS)
+	}
+	if overrideCfg.TerminatedInstanceGCRetentionS != 600 {
+		t.Errorf("TerminatedInstanceGCRetentionS override = %d, want 600", overrideCfg.TerminatedInstanceGCRetentionS)
+	}
+}

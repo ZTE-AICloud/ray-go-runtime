@@ -709,3 +709,32 @@ func TestNewRayConfig_CodeSearchPathFromEnv(t *testing.T) {
 		t.Errorf("CodeSearchPath = %v, want %v (flag must win over env)", flagConfig.CodeSearchPath, want)
 	}
 }
+
+func TestParseClusterFlags_DefaultRedisCredentialsDoNotSkipJobAndClusterID(t *testing.T) {
+	cmd := newTestCmd()
+	if err := cmd.Flags().Set(JobID, "01000000"); err != nil {
+		t.Fatalf("set job-id failed: %v", err)
+	}
+	if err := cmd.Flags().Set(ClusterID, "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c"); err != nil {
+		t.Fatalf("set cluster-id failed: %v", err)
+	}
+
+	// Leave --redis-username and --redis-password at Dummy_Default_Value;
+	// job-id and cluster-id must still be parsed.
+	config, err := NewRayConfig(cmd, false, false)
+	if err != nil {
+		t.Fatalf("NewRayConfig() unexpected error: %v", err)
+	}
+	if config.JobID != "01000000" {
+		t.Errorf("JobID = %q, want %q", config.JobID, "01000000")
+	}
+	if config.ClusterID != "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c" {
+		t.Errorf("ClusterID = %q, want %q", config.ClusterID, "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c")
+	}
+	if config.RedisUsername != "" {
+		t.Errorf("RedisUsername = %q, want empty when at Dummy_Default_Value", config.RedisUsername)
+	}
+	if config.RedisPassword != "" {
+		t.Errorf("RedisPassword = %q, want empty when at Dummy_Default_Value", config.RedisPassword)
+	}
+}

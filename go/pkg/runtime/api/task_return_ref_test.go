@@ -62,6 +62,9 @@ type recordingObjectStore struct {
 	deleteCalls []deleteCall
 	// deleteErr, when non-nil, is returned by Delete to simulate a store failure.
 	deleteErr error
+
+	// waitFn, when non-nil, overrides WaitWithOptions for unit tests.
+	waitFn func(opts object.WaitOptions) ([]bool, error)
 }
 
 // deleteCall records a single ObjectStore.Delete invocation.
@@ -123,6 +126,9 @@ func (s *recordingObjectStore) Wait(objectIDs []*ids.ObjectID, numObjects int, t
 	return nil, nil
 }
 func (s *recordingObjectStore) WaitWithOptions(opts object.WaitOptions) ([]bool, error) {
+	if s.waitFn != nil {
+		return s.waitFn(opts)
+	}
 	return nil, nil
 }
 func (s *recordingObjectStore) Delete(objectIDs []*ids.ObjectID, localOnly bool) error {
@@ -180,16 +186,16 @@ type recordingRuntime struct {
 	store object.ObjectStore
 }
 
-func (r recordingRuntime) Start() error                                 { return nil }
-func (r recordingRuntime) Shutdown() error                              { return nil }
-func (r recordingRuntime) Run() error                                   { return nil }
-func (r recordingRuntime) IsInitialized() bool                          { return true }
-func (r recordingRuntime) WorkerContext() contract.WorkerContext        { return nil }
-func (r recordingRuntime) GetRunMode() contract.RunMode                 { return contract.RunModeCluster }
-func (r recordingRuntime) IsLocalMode() bool                            { return false }
-func (r recordingRuntime) WasCurrentActorRestarted() bool               { return false }
-func (r recordingRuntime) GetAllNodeInfo() []contract.NodeInfo          { return nil }
-func (r recordingRuntime) GetAllActorInfo() []contract.ActorInfo        { return nil }
+func (r recordingRuntime) Start() error                          { return nil }
+func (r recordingRuntime) Shutdown() error                       { return nil }
+func (r recordingRuntime) Run() error                            { return nil }
+func (r recordingRuntime) IsInitialized() bool                   { return true }
+func (r recordingRuntime) WorkerContext() contract.WorkerContext { return nil }
+func (r recordingRuntime) GetRunMode() contract.RunMode          { return contract.RunModeCluster }
+func (r recordingRuntime) IsLocalMode() bool                     { return false }
+func (r recordingRuntime) WasCurrentActorRestarted() bool        { return false }
+func (r recordingRuntime) GetAllNodeInfo() []contract.NodeInfo   { return nil }
+func (r recordingRuntime) GetAllActorInfo() []contract.ActorInfo { return nil }
 func (r recordingRuntime) GetAllActorInfoByFilter(jobID ids.JobID, state contract.ActorState) []contract.ActorInfo {
 	return nil
 }
@@ -204,7 +210,7 @@ func (r recordingRuntime) GetCurrentActorHandle() submitter.ActorHandle { return
 func (r recordingRuntime) GetObjectStore() object.ObjectStore           { return r.store }
 func (r recordingRuntime) GetTaskSubmitter() submitter.TaskSubmitter    { return nil }
 func (r recordingRuntime) GetFunctionManager() function.Manager         { return nil }
-func (r recordingRuntime) CreateRuntimeEnv() contract.RuntimeEnv { return contract.RuntimeEnv{} }
+func (r recordingRuntime) CreateRuntimeEnv() contract.RuntimeEnv        { return contract.RuntimeEnv{} }
 func (r recordingRuntime) DeserializeRuntimeEnv(serializedRuntimeEnv string) (contract.RuntimeEnv, error) {
 	return contract.UnmarshalRuntimeEnv(serializedRuntimeEnv)
 }
@@ -396,6 +402,46 @@ func TestRayPutWithOwnerRejectsOwner(t *testing.T) {
 	}
 	if store.putRawCalls != 1 {
 		t.Fatalf("Ray.PutWithOwner without owner: putRawCalls=%d; want 1", store.putRawCalls)
+	}
+}
+
+func TestGetList_NilEntryReturnsErrorWithoutPanic(t *testing.T) {
+	_, _ = newRecordingHandle()
+	defer clearHandle()
+
+	ref1 := NewObjectRef[int](ids.NewObjectID(), "int", false)
+	_, err := GetList([]*ObjectRef[int]{nil, ref1})
+	if err == nil {
+		t.Fatal("GetList with nil entry succeeded, want error")
+	}
+}
+
+func TestWait_NilEntryPreservesReadyFlagAlignment(t *testing.T) {
+	store, _ := newRecordingHandle()
+	defer clearHandle()
+
+	id1 := ids.NewObjectID()
+	id2 := ids.NewObjectID()
+	ref1 := NewObjectRef[int](id1, "int", false)
+	ref2 := NewObjectRef[int](id2, "int", false)
+
+	store.waitFn = func(opts object.WaitOptions) ([]bool, error) {
+		if len(opts.ObjectIDs) != 2 {
+			t.Fatalf("WaitWithOptions got %d objectIDs, want 2", len(opts.ObjectIDs))
+		}
+		// Mark ref1 ready and ref2 unready.
+		return []bool{true, false}, nil
+	}
+
+	res, err := Wait([]*ObjectRef[int]{nil, ref1, ref2}, 1, 100, false)
+	if err != nil {
+		t.Fatalf("Wait returned unexpected error: %v", err)
+	}
+	if len(res.Ready()) != 1 || res.Ready()[0] != ref1 {
+		t.Fatalf("Wait Ready = %v, want [%v]", res.Ready(), ref1)
+	}
+	if len(res.Unready()) != 2 || res.Unready()[0] != nil || res.Unready()[1] != ref2 {
+		t.Fatalf("Wait Unready = %v, want [nil, %v]", res.Unready(), ref2)
 	}
 }
 

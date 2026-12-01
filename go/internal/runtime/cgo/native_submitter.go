@@ -102,6 +102,7 @@ func (s *NativeTaskSubmitter) SubmitTask(
 
 	// Call CGO function. The function's language is passed explicitly so the
 	// submitted descriptor is not labelled with the wrong language.
+	var cErr *C.char
 	cResult := C.CNativeTaskSubmitter_SubmitTask(
 		C.int(functionDescriptor.GetLanguage()),
 		(**C.char)(unsafe.Pointer(argPtr(cFuncDescArray))),
@@ -110,7 +111,15 @@ func (s *NativeTaskSubmitter) SubmitTask(
 		C.int(len(args)),
 		C.int(numReturns),
 		cOptions,
+		&cErr,
 	)
+
+	if cErr != nil {
+		if cResult != nil {
+			C.CNativeCommon_FreeCObjectIdArray(cResult)
+		}
+		return nil, fmt.Errorf("SubmitTask failed: %w", cError(cErr))
+	}
 
 	if cResult == nil {
 		return nil, nil
@@ -157,6 +166,7 @@ func (s *NativeTaskSubmitter) CreateActor(
 	}
 
 	// Call CGO function
+	var cErr *C.char
 	cResult := C.CNativeTaskSubmitter_CreateActor(
 		C.int(functionDescriptor.GetLanguage()),
 		(**C.char)(unsafe.Pointer(argPtr(cFuncDescArray))),
@@ -164,10 +174,18 @@ func (s *NativeTaskSubmitter) CreateActor(
 		(*C.CFunctionArg)(unsafe.Pointer(argPtr(cArgs))),
 		C.int(len(args)),
 		cOptions,
+		&cErr,
 	)
 
+	if cErr != nil {
+		if cResult != nil {
+			C.CNativeCommon_FreeCByteArray(cResult)
+		}
+		return ids.NilActorID(), fmt.Errorf("CreateActor failed: %w", cError(cErr))
+	}
+
 	if cResult == nil {
-		return ids.NilActorID(), nil
+		return ids.NilActorID(), fmt.Errorf("CreateActor failed: empty actor ID returned")
 	}
 
 	// Free C string array is now handled by defer
@@ -216,6 +234,7 @@ func (s *NativeTaskSubmitter) SubmitActorTask(
 	actorIDBinary := actorID.Binary()
 
 	// Call CGO function
+	var cErr *C.char
 	cResult := C.CNativeTaskSubmitter_SubmitActorTask(
 		byteSlicePtr(actorIDBinary),
 		C.int(len(actorIDBinary)),
@@ -226,7 +245,15 @@ func (s *NativeTaskSubmitter) SubmitActorTask(
 		C.int(len(args)),
 		C.int(numReturns),
 		cOptions,
+		&cErr,
 	)
+
+	if cErr != nil {
+		if cResult != nil {
+			C.CNativeCommon_FreeCObjectIdArray(cResult)
+		}
+		return nil, fmt.Errorf("SubmitActorTask failed: %w", cError(cErr))
+	}
 
 	if cResult == nil {
 		return nil, nil
@@ -704,7 +731,13 @@ func freeActorCreationOptions(opts *C.CActorCreationOptions) {
 
 // convertCObjectIdArrayToGo converts C.CObjectIdArray to Go []ids.ObjectID.
 func convertCObjectIdArrayToGo(cArray *C.CObjectIdArray) ([]ids.ObjectID, error) {
-	if cArray == nil || cArray.count <= 0 {
+	if cArray == nil {
+		return nil, nil
+	}
+	// Always release the CObjectIdArray, including on early error returns.
+	defer C.CNativeCommon_FreeCObjectIdArray(cArray)
+
+	if cArray.count <= 0 {
 		return nil, nil
 	}
 
@@ -722,10 +755,6 @@ func convertCObjectIdArrayToGo(cArray *C.CObjectIdArray) ([]ids.ObjectID, error)
 		}
 		result[i] = objectID
 	}
-
-	// Free the entire CObjectIdArray
-	// This properly releases all nested CByteArray elements
-	C.CNativeCommon_FreeCObjectIdArray(cArray)
 
 	return result, nil
 }

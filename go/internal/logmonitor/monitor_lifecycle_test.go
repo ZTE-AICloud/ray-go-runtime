@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -204,8 +205,11 @@ func TestPublishFailureDoesNotStopLoopParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("checkLogFilesAndPublishUpdates() error = %v", err)
 	}
-	if !published {
-		t.Fatal("expected published = true when new lines were consumed even if publish returns error")
+	if published {
+		t.Fatal("expected published = false when Publish fails so the Run loop backs off instead of busy-looping")
+	}
+	if len(publisher.batches) != 1 {
+		t.Fatalf("len(publisher.batches) = %d, want 1 attempted batch", len(publisher.batches))
 	}
 }
 
@@ -340,6 +344,24 @@ func TestShouldUpdateFilenamesThrottlesOnLargeDirectory(t *testing.T) {
 	}
 	if !m.shouldUpdateFilenames(now.Add(6 * time.Second)) {
 		t.Fatal("shouldUpdateFilenames() = false after nameUpdateInterval elapsed, want true")
+	}
+}
+
+func TestIsSignalZeroAlive(t *testing.T) {
+	if !isSignalZeroAlive(nil) {
+		t.Fatal("isSignalZeroAlive(nil) = false, want true")
+	}
+	if !isSignalZeroAlive(syscall.EPERM) {
+		t.Fatal("isSignalZeroAlive(EPERM) = false, want true")
+	}
+	if !isSignalZeroAlive(fmt.Errorf("wrapped: %w", syscall.EPERM)) {
+		t.Fatal("isSignalZeroAlive(wrapped EPERM) = false, want true")
+	}
+	if isSignalZeroAlive(syscall.ESRCH) {
+		t.Fatal("isSignalZeroAlive(ESRCH) = true, want false")
+	}
+	if !defaultIsProcAlive(os.Getpid()) {
+		t.Fatal("defaultIsProcAlive(current pid) = false, want true")
 	}
 }
 

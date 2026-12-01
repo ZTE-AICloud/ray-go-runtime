@@ -207,3 +207,23 @@ func TestConvertFunctionArgToC_RoundTrip_Reference(t *testing.T) {
 		t.Errorf("Expected OwnerAddress %q, got %q", string(ownerAddress), string(roundTripArg.OwnerAddress))
 	}
 }
+
+func TestResourcesToString_PrecisionAndDeterminism(t *testing.T) {
+	if got := ResourcesToString(nil); got != "" {
+		t.Fatalf("ResourcesToString(nil) = %q, want empty", got)
+	}
+	if got := ResourcesToString(map[string]float64{}); got != "" {
+		t.Fatalf("ResourcesToString(empty) = %q, want empty", got)
+	}
+
+	got := ResourcesToString(map[string]float64{
+		"GPU":    0.25,
+		"CPU":    0.01,
+		"custom": 0.125,
+		"whole":  2.0,
+	})
+	want := "CPU:0.01,GPU:0.25,custom:0.125,whole:2"
+	if got != want {
+		t.Fatalf("ResourcesToString() = %q, want %q", got, want)
+	}
+}

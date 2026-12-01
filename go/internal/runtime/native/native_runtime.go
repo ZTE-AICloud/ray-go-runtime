@@ -23,6 +23,7 @@ package native
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -954,7 +955,10 @@ func convertToBaseOptions(apiOpts *options.InitializeOptions) (base.InitializeOp
 
 	var clusterIDBytes []byte
 	if apiOpts.Job.ClusterID != "" {
-		clusterIDBytes = []byte(apiOpts.Job.ClusterID)
+		clusterIDBytes, err = hex.DecodeString(apiOpts.Job.ClusterID)
+		if err != nil {
+			return base.InitializeOptions{}, fmt.Errorf("invalid ClusterID: %w", err)
+		}
 	}
 
 	return base.InitializeOptions{

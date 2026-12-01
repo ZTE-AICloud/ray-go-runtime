@@ -370,18 +370,17 @@ func (m *Monitor) checkLogFilesAndPublishUpdates() (bool, error) {
 				ActorName: fileInfo.actorName,
 				TaskName:  fileInfo.taskName,
 			}); err != nil {
-				// Matches the Python log_monitor.py flush(): a failed publish
-				// still counts as "published" so the Run loop keeps polling
-				// (parity behavior, verified by the *Parity tests). The error
-				// itself is logged at most once per interval so a prolonged
-				// GCS outage does not flood log_monitor.log from every open
-				// file on every scan cycle.
+				// Do not mark anythingPublished on failure so the Run loop
+				// sleeps for defaultIdleSleep instead of busy-looping during a
+				// GCS outage. The error itself is logged at most once per
+				// interval so log_monitor.log is not flooded.
 				if time.Since(m.lastPublishErrLog) >= publishErrorLogInterval {
 					logger.Error(err, "drop log batch after publish failure", "lines", len(pending))
 					m.lastPublishErrLog = time.Now()
 				}
+			} else {
+				anythingPublished = true
 			}
-			anythingPublished = true
 			pending = pending[:0]
 			pendingBytes = 0
 			return nil

@@ -748,3 +748,130 @@ func (r *Reconciler) fillAutoscalingState(autoscalingState *proto.AutoscalingSta
 			})
 	}
 }
+
+// handleMissingRayNodes reconciles worker IM instances that still point at Ray
+// nodes absent from the GCS node snapshot. GCS is the source of truth for Ray
+// node liveness; if a worker node_id is missing entirely, transition it to
+// RAY_STOPPED so it can proceed through the RAY_STOPPED -> TERMINATING path
+// instead of lingering as RAY_RUNNING with a stale node_id.
+// The head node is intentionally skipped.
+// Corresponds to Python Reconciler._handle_missing_ray_nodes.
+func (r *Reconciler) handleMissingRayNodes(rayNodes []*proto.NodeState) {
+	imInstances, version, err := r.getImInstances()
+	if err != nil {
+		return
+	}
+
+	candidates := make([]*proto.Instance, 0)
+	for _, instance := range imInstances {
+		if instance.NodeKind == proto.NodeKind_HEAD {
+			continue
+		}
+		if instance.GetNodeId() == "" {
+			continue
+		}
+		switch instance.Status {
+		case proto.Instance_RAY_RUNNING,
+			proto.Instance_RAY_STOP_REQUESTED,
+			proto.Instance_RAY_STOPPING:
+			candidates = append(candidates, instance)
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	rayNodeIDs := make(map[string]struct{}, len(rayNodes))
+	for _, n := range rayNodes {
+		rayNodeIDs[hex.EncodeToString(n.NodeId)] = struct{}{}
+	}
+
+	updates := make([]*proto.InstanceUpdateEvent, 0)
+	for _, instance := range candidates {
+		nodeID := instance.GetNodeId()
+		if _, exists := rayNodeIDs[nodeID]; exists {
+			continue
+		}
+		instanceType := instance.InstanceType
+		updates = append(updates, &proto.InstanceUpdateEvent{
+			InstanceId:        instance.InstanceId,
+			NewInstanceStatus: proto.Instance_RAY_STOPPED,
+			Details:           fmt.Sprintf("ray node %s no longer found in GCS", nodeID),
+			RayNodeId:         &nodeID,
+			InstanceType:      &instanceType,
+		})
+	}
+
+	r.updateInstanceManager(version, updates)
+}
+
+// gcTerminatedInstances deletes terminal instance records (TERMINATED and
+// ALLOCATION_FAILED) retained past the GC window so instance storage does not
+// grow without bound on churning clusters.
+// Records whose node_id is still present in the GCS node snapshot are kept
+// regardless of age so they are not resurrected as unmanaged ALLOCATED
+// instances.
+// Corresponds to Python Reconciler._gc_terminated_instances.
+func (r *Reconciler) gcTerminatedInstances(
+	reconcileConfig *instance_manager.InstanceReconcileConfig,
+	rayNodes []*proto.NodeState,
+) {
+	if reconcileConfig == nil {
+		return
+	}
+	retentionS := reconcileConfig.TerminatedInstanceGCRetentionS
+	if retentionS < 0 {
+		// Negative retention disables GC.
+		return
+	}
+
+	instances, version, err := r.getImInstances()
+	if err != nil {
+		return
+	}
+
+	liveRayNodeIDs := make(map[string]struct{}, len(rayNodes))
+	for _, n := range rayNodes {
+		liveRayNodeIDs[hex.EncodeToString(n.NodeId)] = struct{}{}
+	}
+
+	nowNs := instance_manager.NowUnixNano()
+	retentionNs := int64(retentionS) * int64(time.Second)
+	toDelete := make([]string, 0)
+	for _, instance := range instances {
+		if instance.Status != proto.Instance_TERMINATED &&
+			instance.Status != proto.Instance_ALLOCATION_FAILED {
+			continue
+		}
+		if nodeID := instance.GetNodeId(); nodeID != "" {
+			if _, ok := liveRayNodeIDs[nodeID]; ok {
+				continue
+			}
+		}
+		terminalTimes := instance_manager.InstanceUtil.GetStatusTransitionTimesNs(instance, instance.Status)
+		if len(terminalTimes) == 0 {
+			continue
+		}
+		maxTime := terminalTimes[0]
+		for _, ts := range terminalTimes[1:] {
+			if ts > maxTime {
+				maxTime = ts
+			}
+		}
+		if nowNs-maxTime >= retentionNs {
+			toDelete = append(toDelete, instance.InstanceId)
+		}
+	}
+
+	if len(toDelete) == 0 {
+		return
+	}
+
+	res := r.instanceManager.DeleteInstances(toDelete, &version)
+	if !res.Success {
+		log.Log.V(1).Info(
+			"Deferred GC of terminal instances due to storage version mismatch; will retry next reconcile.",
+			"count", len(toDelete),
+		)
+	}
+}

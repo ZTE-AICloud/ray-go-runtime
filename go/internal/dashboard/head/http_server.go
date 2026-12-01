@@ -84,6 +84,9 @@ type HeadConfig struct {
 	// files, aligned with the Python logging_utils.redirect_stdout_stderr_if_needed.
 	StdoutFilepath string
 	StderrFilepath string
+	// GCSIsPassive indicates GCS started in passive (standby) mode, aligned
+	// with the --gcs-is-passive flag passed by services.py.
+	GCSIsPassive bool
 }
 
 // DefaultHeadConfig returns the default configuration with the Python-compatible
@@ -205,23 +208,35 @@ func NewHTTPServer(cfg *HeadConfig, mods []HeadModule, metrics *MetricsRegistry)
 	}, nil
 }
 
-// Run starts the HTTP listener, retrying on a new port when the configured
-// port is taken (aligned with http_port_retries), and serves until ctx is
-// cancelled.
-func (s *HTTPServer) Run(ctx context.Context) error {
+// Listen binds the TCP listener, retrying on subsequent ports when the
+// configured port is taken (aligned with http_port_retries), and updates
+// cfg.HTTPPort with the actual bound port (including ephemeral --port=0 and
+// port-retry increments).
+func (s *HTTPServer) Listen() (net.Listener, error) {
 	ln, err := net.Listen("tcp", s.server.Addr)
 	// The initial net.Listen above is attempt #1; the loop performs the
 	// remaining HTTPPortRetries attempts, for 1+retries total — matching
 	// Python's for i in range(1 + retries). With retries=0 a taken port is a
 	// hard failure, as the Python head does.
-	for i := 0; err != nil && i < s.cfg.HTTPPortRetries; i++ {
+	// Skip incrementing port when HTTPPort==0 (ephemeral OS-assigned port).
+	for i := 0; err != nil && i < s.cfg.HTTPPortRetries && s.cfg.HTTPPort > 0; i++ {
 		s.cfg.HTTPPort++
 		s.server.Addr = fmt.Sprintf("%s:%d", s.cfg.HTTPHost, s.cfg.HTTPPort)
 		ln, err = net.Listen("tcp", s.server.Addr)
 	}
 	if err != nil {
-		return fmt.Errorf("failed to find valid port after %d retries: %w", s.cfg.HTTPPortRetries, err)
+		return nil, fmt.Errorf("failed to find valid port after %d retries: %w", s.cfg.HTTPPortRetries, err)
 	}
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		s.cfg.HTTPPort = tcpAddr.Port
+		s.server.Addr = fmt.Sprintf("%s:%d", s.cfg.HTTPHost, s.cfg.HTTPPort)
+	}
+	return ln, nil
+}
+
+// Serve serves HTTP requests on an already-bound listener until ctx is
+// cancelled.
+func (s *HTTPServer) Serve(ctx context.Context, ln net.Listener) error {
 	go func() {
 		<-ctx.Done()
 		_ = s.server.Shutdown(context.Background())
@@ -230,6 +245,17 @@ func (s *HTTPServer) Run(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// Run starts the HTTP listener, retrying on a new port when the configured
+// port is taken (aligned with http_port_retries), and serves until ctx is
+// cancelled.
+func (s *HTTPServer) Run(ctx context.Context) error {
+	ln, err := s.Listen()
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, ln)
 }
 
 // Address returns the actual bound host:port.

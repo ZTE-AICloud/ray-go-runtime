@@ -22,6 +22,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ray/common/id.h"
@@ -34,7 +35,6 @@
 #include "ray/core_worker/lib/go/task_submitter_ops.h"
 #include "ray/util/logging.h"
 
-using ray::go::CgoErrorHandler;
 using ray::go::CgoTypeConverter;
 
 // ============================================================================
@@ -110,6 +110,38 @@ CObjectIdArray *CreateCObjectIdArray(const std::vector<ray::ObjectID> &ids) {
   return result_ptr.release();
 }
 
+// Helper to initialize error_out and translate C++ exceptions into a
+// heap-allocated C error string (caller-freed with free()).
+template <typename Func>
+auto ExecuteWithErrorOut(const char *func_name, char **error_out, Func &&func)
+    -> decltype(func()) {
+  using ResultType = decltype(func());
+  if (error_out != nullptr) {
+    *error_out = nullptr;
+  }
+  try {
+    return std::forward<Func>(func)();
+  } catch (const std::exception &e) {
+    RAY_LOG(ERROR) << "CGO Error: " << func_name << " failed: " << e.what();
+    if (error_out != nullptr) {
+      *error_out = CgoTypeConverter::ToCString(e.what());
+    }
+    return ResultType{};
+  } catch (...) {
+    RAY_LOG(ERROR) << "CGO Error: " << func_name << " failed with unknown exception";
+    if (error_out != nullptr) {
+      *error_out = CgoTypeConverter::ToCString("unknown exception");
+    }
+    return ResultType{};
+  }
+}
+
+void SetErrorOut(char **error_out, const std::string &message) {
+  if (error_out != nullptr) {
+    *error_out = CgoTypeConverter::ToCString(message);
+  }
+}
+
 }  // anonymous namespace
 // ============================================================================
 // CGO Exports - TaskSubmitter Functions
@@ -122,14 +154,16 @@ extern "C" CObjectIdArray *CNativeTaskSubmitter_SubmitTask(
     const CFunctionArg *args,
     int args_count,
     int num_returns,
-    const CTaskOptions *options) {
-  return CgoErrorHandler::Execute(
-      "CNativeTaskSubmitter_SubmitTask", [&]() -> CObjectIdArray * {
+    const CTaskOptions *options,
+    char **error_out) {
+  return ExecuteWithErrorOut(
+      "CNativeTaskSubmitter_SubmitTask", error_out, [&]() -> CObjectIdArray * {
         // Build function descriptor
         std::vector<std::string> func_desc_vec = CNativeCommon_ConvertToStringVector(
             function_descriptor, function_descriptor_count);
         if (func_desc_vec.empty()) {
           RAY_LOG(ERROR) << "Empty function descriptor";
+          SetErrorOut(error_out, "empty function descriptor");
           return nullptr;
         }
 
@@ -175,7 +209,14 @@ extern "C" CObjectIdArray *CNativeTaskSubmitter_SubmitTask(
           return_ids.push_back(ray::ObjectID::FromBinary(ref.object_id()));
         }
 
-        return CreateCObjectIdArray(return_ids);
+        if (return_ids.empty()) {
+          return nullptr;
+        }
+        CObjectIdArray *result = CreateCObjectIdArray(return_ids);
+        if (result == nullptr) {
+          SetErrorOut(error_out, "failed to allocate return object ID array");
+        }
+        return result;
       });
 }
 
@@ -185,14 +226,16 @@ extern "C" CByteArray *CNativeTaskSubmitter_CreateActor(
     int function_descriptor_count,
     const CFunctionArg *args,
     int args_count,
-    const CActorCreationOptions *options) {
-  return CgoErrorHandler::Execute(
-      "CNativeTaskSubmitter_CreateActor", [&]() -> CByteArray * {
+    const CActorCreationOptions *options,
+    char **error_out) {
+  return ExecuteWithErrorOut(
+      "CNativeTaskSubmitter_CreateActor", error_out, [&]() -> CByteArray * {
         // Build function descriptor
         std::vector<std::string> func_desc_vec = CNativeCommon_ConvertToStringVector(
             function_descriptor, function_descriptor_count);
         if (func_desc_vec.empty()) {
           RAY_LOG(ERROR) << "Empty function descriptor for actor creation";
+          SetErrorOut(error_out, "empty function descriptor for actor creation");
           return nullptr;
         }
 
@@ -254,7 +297,11 @@ extern "C" CByteArray *CNativeTaskSubmitter_CreateActor(
 
         // Convert to CByteArray
         const std::string &binary = actor_id.Binary();
-        return CgoTypeConverter::StringToCByteArray(binary);
+        CByteArray *result = CgoTypeConverter::StringToCByteArray(binary);
+        if (result == nullptr) {
+          SetErrorOut(error_out, "failed to allocate actor ID byte array");
+        }
+        return result;
       });
 }
 
@@ -267,12 +314,14 @@ extern "C" CObjectIdArray *CNativeTaskSubmitter_SubmitActorTask(
     const CFunctionArg *args,
     int args_count,
     int num_returns,
-    const CTaskOptions *options) {
-  return CgoErrorHandler::Execute(
-      "CNativeTaskSubmitter_SubmitActorTask", [&]() -> CObjectIdArray * {
+    const CTaskOptions *options,
+    char **error_out) {
+  return ExecuteWithErrorOut(
+      "CNativeTaskSubmitter_SubmitActorTask", error_out, [&]() -> CObjectIdArray * {
         // Parse actor ID
         if (actor_id_data == nullptr || actor_id_size <= 0) {
           RAY_LOG(ERROR) << "Invalid actor ID";
+          SetErrorOut(error_out, "invalid actor ID");
           return nullptr;
         }
         ray::ActorID actor_id =
@@ -283,6 +332,7 @@ extern "C" CObjectIdArray *CNativeTaskSubmitter_SubmitActorTask(
             function_descriptor, function_descriptor_count);
         if (func_desc_vec.empty()) {
           RAY_LOG(ERROR) << "Empty function descriptor for actor task";
+          SetErrorOut(error_out, "empty function descriptor for actor task");
           return nullptr;
         }
 
@@ -321,7 +371,14 @@ extern "C" CObjectIdArray *CNativeTaskSubmitter_SubmitActorTask(
           return_ids.push_back(ray::ObjectID::FromBinary(ref.object_id()));
         }
 
-        return CreateCObjectIdArray(return_ids);
+        if (return_ids.empty()) {
+          return nullptr;
+        }
+        CObjectIdArray *result = CreateCObjectIdArray(return_ids);
+        if (result == nullptr) {
+          SetErrorOut(error_out, "failed to allocate return object ID array");
+        }
+        return result;
       });
 }
 
@@ -329,8 +386,12 @@ extern "C" int CNativeTaskSubmitter_GetActor(const char *name,
                                              const char *namespace_,
                                              CByteArray **actor_id_out,
                                              char **error_out) {
-  return CgoErrorHandler::Execute("CNativeTaskSubmitter_GetActor", [&]() -> int {
+  return ExecuteWithErrorOut("CNativeTaskSubmitter_GetActor", error_out, [&]() -> int {
+    if (actor_id_out != nullptr) {
+      *actor_id_out = nullptr;
+    }
     if (!name || !actor_id_out) {
+      SetErrorOut(error_out, "invalid arguments: name and actor_id_out must not be null");
       return 0;
     }
 
@@ -349,23 +410,29 @@ extern "C" int CNativeTaskSubmitter_GetActor(const char *name,
 
     const auto &status = result.second;
     if (status.IsNotFound()) {
-      // Actor not found - return nil actor ID
+      // Actor not found - return nil actor ID without setting error_out
       *actor_id_out = CgoTypeConverter::StringToCByteArray(ray::ActorID::Nil().Binary());
       return 1;
     }
 
     if (!status.ok()) {
+      SetErrorOut(error_out, status.ToString());
       return 0;
     }
 
     const auto &actor_handle = result.first;
     if (!actor_handle) {
+      SetErrorOut(error_out, "GetNamedActorHandle returned null actor handle");
       return 0;
     }
 
     // Convert actor ID to CByteArray
     const std::string &binary = actor_handle->GetActorID().Binary();
     *actor_id_out = CgoTypeConverter::StringToCByteArray(binary);
+    if (*actor_id_out == nullptr) {
+      SetErrorOut(error_out, "failed to allocate actor ID byte array");
+      return 0;
+    }
     return 1;
   });
 }
@@ -375,17 +442,10 @@ extern "C" int CNativeTaskSubmitter_KillActor(const char *actor_id_data,
                                               bool force,
                                               bool no_restart,
                                               char **error_out) {
-  return CgoErrorHandler::Execute("CNativeTaskSubmitter_KillActor", [&]() -> int {
-    // Always initialize the output so a caller that observes a failure
-    // without error_out never reads an uninitialized pointer.
-    if (error_out) {
-      *error_out = nullptr;
-    }
+  return ExecuteWithErrorOut("CNativeTaskSubmitter_KillActor", error_out, [&]() -> int {
     if (actor_id_data == nullptr || actor_id_size <= 0) {
       RAY_LOG(ERROR) << "KillActor called with invalid actor ID";
-      if (error_out) {
-        *error_out = CgoTypeConverter::ToCString("invalid actor ID");
-      }
+      SetErrorOut(error_out, "invalid actor ID");
       return 0;
     }
 
@@ -394,9 +454,7 @@ extern "C" int CNativeTaskSubmitter_KillActor(const char *actor_id_data,
         ray::ActorID::FromBinary(std::string(actor_id_data, actor_id_size));
     if (actor_id.IsNil()) {
       RAY_LOG(ERROR) << "KillActor called with nil actor ID";
-      if (error_out) {
-        *error_out = CgoTypeConverter::ToCString("nil actor ID");
-      }
+      SetErrorOut(error_out, "nil actor ID");
       return 0;
     }
 
@@ -413,9 +471,7 @@ extern "C" int CNativeTaskSubmitter_KillActor(const char *actor_id_data,
     if (!status.ok()) {
       RAY_LOG(ERROR) << "KillActor failed: actor_id=" << actor_id.Hex()
                      << ", status=" << status.ToString();
-      if (error_out) {
-        *error_out = CgoTypeConverter::ToCString(status.ToString());
-      }
+      SetErrorOut(error_out, status.ToString());
       return 0;
     }
     return 1;

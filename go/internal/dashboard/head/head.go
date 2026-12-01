@@ -77,14 +77,21 @@ func (h *DashboardHead) Run(ctx context.Context) error {
 	if h.metrics != nil {
 		h.metrics.startComponentMetricsLoop(ctx, h.cfg)
 	}
-	var httpSrv *HTTPServer
+	errCh := make(chan error, len(h.mods)+2)
 	if h.cfg.ServeFrontend {
-		var err error
-		httpSrv, err = NewHTTPServer(h.cfg, h.mods, h.metrics)
+		httpSrv, err := NewHTTPServer(h.cfg, h.mods, h.metrics)
 		if err != nil {
 			return err
 		}
-		go func() { _ = httpSrv.Run(ctx) }()
+		// Bind the listener synchronously before publishing the dashboard
+		// address to GCS KV so bind failures terminate startup immediately and
+		// h.cfg.HTTPPort reflects the actual bound port (including --port=0
+		// and port-retry increments).
+		ln, err := httpSrv.Listen()
+		if err != nil {
+			return err
+		}
+		go func() { errCh <- httpSrv.Serve(ctx, ln) }()
 		host, port := httpSrv.Address()
 		log.Log.Info("http server initialized", "address", fmt.Sprintf("%s:%d", host, port))
 	} else {
@@ -115,7 +122,6 @@ func (h *DashboardHead) Run(ctx context.Context) error {
 	// only logged and the head keeps running: the gcsCheckAlive probe is the
 	// long-lived task that keeps the process resident. Only a real module error
 	// or ctx cancellation terminates the head.
-	errCh := make(chan error, len(h.mods)+1)
 	go func() { errCh <- h.gcsCheckAlive(ctx) }()
 	for _, m := range h.mods {
 		m := m

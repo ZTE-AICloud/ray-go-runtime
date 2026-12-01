@@ -207,7 +207,13 @@ func NewAutoscalerMonitor(address string, configReader instance_manager.IConfigR
 		if err != nil {
 			log.Log.V(1).Error(err, "failed to get event logger")
 		} else {
-			monitor.eventLogger, err = NewAutoscalerEventLogger(rayEventLogger)
+			logClusterShape := true
+			if configReader != nil {
+				if cachedCfg, cfgErr := configReader.GetCachedAutoscalingConfig(); cfgErr == nil && cachedCfg != nil {
+					logClusterShape = cachedCfg.GetProvider() != instance_manager.ProviderReadOnly
+				}
+			}
+			monitor.eventLogger, err = NewAutoscalerEventLogger(rayEventLogger, logClusterShape)
 			if err != nil {
 				log.Log.V(1).Error(err, "failed to create AutoscalerEventLogger")
 				monitor.eventLogger = nil

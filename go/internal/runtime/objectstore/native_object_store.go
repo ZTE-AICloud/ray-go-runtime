@@ -146,7 +146,7 @@ import (
 //	defer pinner.Unpin()
 //	// use ptr in CGO call
 func cgoByteSlice(data []byte) (*C.char, C.int, runtime.Pinner) {
-	if data == nil {
+	if len(data) == 0 {
 		return nil, 0, runtime.Pinner{}
 	}
 
@@ -505,11 +505,19 @@ func (n *NativeObjectStore) GetAllReferenceCounts() (map[ids.ObjectID][2]int64, 
 	return result, nil
 }
 
-func (n *NativeObjectStore) nativePut(obj *object.NativeRayObject) (*ids.ObjectID, error) {
-	n.cgoMu.Lock()
-	defer n.cgoMu.Unlock()
-
-	objectID, writePtr, handle, err := n.nativeCreateOwned(obj.Metadata, len(obj.Data))
+// putOwnedWithOps executes the CreateOwned -> WriteData -> SealOwned sequence,
+// releasing the buffer handle and rolling back the incremented local reference
+// if WriteData or SealOwned fails. Extracted for unit testing without a live
+// C++ CoreWorker.
+func putOwnedWithOps(
+	obj *object.NativeRayObject,
+	createOwned func(metadata []byte, dataSize int) (*ids.ObjectID, uintptr, uint64, error),
+	writeData func(handle uint64, writePtr uintptr, src []byte) error,
+	sealOwned func(objectID *ids.ObjectID) error,
+	releaseBuffer func(handle uint64),
+	removeLocalRef func(objectID *ids.ObjectID) error,
+) (*ids.ObjectID, error) {
+	objectID, writePtr, handle, err := createOwned(obj.Metadata, len(obj.Data))
 	if err != nil {
 		return nil, err
 	}
@@ -517,26 +525,43 @@ func (n *NativeObjectStore) nativePut(obj *object.NativeRayObject) (*ids.ObjectI
 	// data == nullptr: object already exists in plasma; Seal to finalize the
 	// OBJECT_IN_PLASMA entry without writing.
 	if handle == 0 {
-		if err := n.nativeSealOwned(objectID); err != nil {
+		if err := sealOwned(objectID); err != nil {
+			_ = removeLocalRef(objectID)
 			return nil, err
 		}
 		return objectID, nil
 	}
 
 	// Write the payload with a single memcpy into the object-store buffer.
-	if err := n.nativeWriteData(handle, writePtr, obj.Data); err != nil {
-		releasePlasmaBuffer(handle)
+	if err := writeData(handle, writePtr, obj.Data); err != nil {
+		releaseBuffer(handle)
+		_ = removeLocalRef(objectID)
 		return nil, err
 	}
 
 	// SealOwned finalizes the object but does NOT release the shared_ptr buffer
 	// handle allocated by CreateOwned; release it here regardless to avoid a
 	// per-Put leak of the write buffer.
-	defer releasePlasmaBuffer(handle)
-	if err := n.nativeSealOwned(objectID); err != nil {
+	defer releaseBuffer(handle)
+	if err := sealOwned(objectID); err != nil {
+		_ = removeLocalRef(objectID)
 		return nil, err
 	}
 	return objectID, nil
+}
+
+func (n *NativeObjectStore) nativePut(obj *object.NativeRayObject) (*ids.ObjectID, error) {
+	n.cgoMu.Lock()
+	defer n.cgoMu.Unlock()
+
+	return putOwnedWithOps(
+		obj,
+		n.nativeCreateOwned,
+		n.nativeWriteData,
+		n.nativeSealOwned,
+		releasePlasmaBuffer,
+		n.nativeRemoveLocalReferenceLocked,
+	)
 }
 
 func (n *NativeObjectStore) nativePutWithID(objectID *ids.ObjectID, obj *object.NativeRayObject) error {
@@ -559,12 +584,17 @@ func (n *NativeObjectStore) nativePutWithID(objectID *ids.ObjectID, obj *object.
 
 	if err := n.nativeWriteData(handle, writePtr, obj.Data); err != nil {
 		releasePlasmaBuffer(handle)
+		_ = n.nativeRemoveLocalReferenceLocked(objectID)
 		return err
 	}
 
 	// SealExisting does NOT release the Create-allocated handle; release it here.
 	defer releasePlasmaBuffer(handle)
-	return n.nativeSealExisting(objectID, nil)
+	if err := n.nativeSealExisting(objectID, nil); err != nil {
+		_ = n.nativeRemoveLocalReferenceLocked(objectID)
+		return err
+	}
+	return nil
 }
 
 // nativePutWithIDFallback preserves the pre-existing explicit-ID copy path for
@@ -764,7 +794,12 @@ func (n *NativeObjectStore) nativeAddLocalReference(objectID *ids.ObjectID) erro
 func (n *NativeObjectStore) nativeRemoveLocalReference(objectID *ids.ObjectID) error {
 	n.cgoMu.Lock()
 	defer n.cgoMu.Unlock()
+	return n.nativeRemoveLocalReferenceLocked(objectID)
+}
 
+// nativeRemoveLocalReferenceLocked removes a local reference while the caller
+// already holds n.cgoMu.
+func (n *NativeObjectStore) nativeRemoveLocalReferenceLocked(objectID *ids.ObjectID) error {
 	binary := objectID.Binary()
 	cObjectIDData, cObjectIDSize, pinner := cgoByteSlice(binary)
 	defer pinner.Unpin()

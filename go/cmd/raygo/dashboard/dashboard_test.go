@@ -67,3 +67,36 @@ func TestGetDashboardCmdParsesClusterFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestGetDashboardCmdAcceptsGCSIsPassiveFlag(t *testing.T) {
+	cmd := GetDashboardCmd()
+	origRunE := cmd.RunE
+	origPassive := gcsIsPassive
+	defer func() {
+		cmd.RunE = origRunE
+		gcsIsPassive = origPassive
+		_ = cmd.Flags().Set("gcs-is-passive", "false")
+	}()
+
+	var executed bool
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		executed = true
+		return nil
+	}
+	cmd.SetArgs([]string{
+		"--gcs-address=127.0.0.1:6379",
+		"--cluster-id-hex=0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+		"--node-ip-address=127.0.0.1",
+		"--gcs-is-passive",
+	})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute with --gcs-is-passive failed: %v", err)
+	}
+	if !executed {
+		t.Fatal("command did not execute")
+	}
+	if !gcsIsPassive {
+		t.Fatal("gcsIsPassive = false, want true")
+	}
+}

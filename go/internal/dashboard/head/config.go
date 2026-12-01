@@ -173,6 +173,16 @@ func ParseConfigFromFlags(args []string) (*HeadConfig, error) {
 			cfg.ServeFrontend = false
 		case "--disable-frontend":
 			cfg.ServeFrontend = false
+		case "--gcs-is-passive":
+			if hasValue {
+				b, err := strconv.ParseBool(value)
+				if err != nil {
+					return nil, fmt.Errorf("invalid --gcs-is-passive: %w", err)
+				}
+				cfg.GCSIsPassive = b
+			} else {
+				cfg.GCSIsPassive = true
+			}
 		}
 	}
 	// Populate the cross-language code_search_path from the

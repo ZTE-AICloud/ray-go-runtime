@@ -16,6 +16,7 @@ package objectstore
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"unsafe"
@@ -111,4 +112,134 @@ func TestNativeDelete_EmptyInput(t *testing.T) {
 func TestNativeObjectStoreInterfaceCompliance(t *testing.T) {
 	// Compile-time check that NativeObjectStore implements object.ObjectStore.
 	var _ object.ObjectStore = (*NativeObjectStore)(nil)
+}
+
+func TestCgoByteSlice_NilAndEmptyDoNotPanic(t *testing.T) {
+	ptr, size, pinner := cgoByteSlice(nil)
+	pinner.Unpin()
+	assert.Nil(t, ptr)
+	assert.Equal(t, 0, int(size))
+
+	// Non-nil empty slice must not panic on &data[0].
+	ptr, size, pinner = cgoByteSlice([]byte{})
+	pinner.Unpin()
+	assert.Nil(t, ptr)
+	assert.Equal(t, 0, int(size))
+
+	data := []byte("abc")
+	ptr, size, pinner = cgoByteSlice(data)
+	defer pinner.Unpin()
+	assert.NotNil(t, ptr)
+	assert.Equal(t, 3, int(size))
+}
+
+func TestPutOwnedWithOps_RollsBackLocalRefOnFailure(t *testing.T) {
+	obj := newTestObject("payload", "meta", nil)
+
+	t.Run("WriteFailureReleasesBufferAndRemovesLocalRef", func(t *testing.T) {
+		expectedID := newObjectID()
+		var releasedHandle uint64
+		var removedID *ids.ObjectID
+		sealCalled := false
+
+		gotID, err := putOwnedWithOps(
+			obj,
+			func([]byte, int) (*ids.ObjectID, uintptr, uint64, error) {
+				return expectedID, 0x1000, 42, nil
+			},
+			func(uint64, uintptr, []byte) error {
+				return errors.New("write failed")
+			},
+			func(*ids.ObjectID) error {
+				sealCalled = true
+				return nil
+			},
+			func(h uint64) { releasedHandle = h },
+			func(id *ids.ObjectID) error {
+				removedID = id
+				return nil
+			},
+		)
+
+		require.Error(t, err)
+		assert.Nil(t, gotID)
+		assert.False(t, sealCalled)
+		assert.Equal(t, uint64(42), releasedHandle)
+		assert.Equal(t, expectedID, removedID)
+	})
+
+	t.Run("SealFailureReleasesBufferAndRemovesLocalRef", func(t *testing.T) {
+		expectedID := newObjectID()
+		var releasedHandle uint64
+		var removedID *ids.ObjectID
+
+		gotID, err := putOwnedWithOps(
+			obj,
+			func([]byte, int) (*ids.ObjectID, uintptr, uint64, error) {
+				return expectedID, 0x1000, 99, nil
+			},
+			func(uint64, uintptr, []byte) error { return nil },
+			func(*ids.ObjectID) error { return errors.New("seal failed") },
+			func(h uint64) { releasedHandle = h },
+			func(id *ids.ObjectID) error {
+				removedID = id
+				return nil
+			},
+		)
+
+		require.Error(t, err)
+		assert.Nil(t, gotID)
+		assert.Equal(t, uint64(99), releasedHandle)
+		assert.Equal(t, expectedID, removedID)
+	})
+
+	t.Run("ZeroHandleSealFailureRemovesLocalRef", func(t *testing.T) {
+		expectedID := newObjectID()
+		var removedID *ids.ObjectID
+		releaseCalled := false
+
+		gotID, err := putOwnedWithOps(
+			obj,
+			func([]byte, int) (*ids.ObjectID, uintptr, uint64, error) {
+				return expectedID, 0, 0, nil
+			},
+			func(uint64, uintptr, []byte) error { return nil },
+			func(*ids.ObjectID) error { return errors.New("seal failed") },
+			func(uint64) { releaseCalled = true },
+			func(id *ids.ObjectID) error {
+				removedID = id
+				return nil
+			},
+		)
+
+		require.Error(t, err)
+		assert.Nil(t, gotID)
+		assert.False(t, releaseCalled)
+		assert.Equal(t, expectedID, removedID)
+	})
+
+	t.Run("SuccessReleasesBufferWithoutRemovingLocalRef", func(t *testing.T) {
+		expectedID := newObjectID()
+		var releasedHandle uint64
+		removeCalled := false
+
+		gotID, err := putOwnedWithOps(
+			obj,
+			func([]byte, int) (*ids.ObjectID, uintptr, uint64, error) {
+				return expectedID, 0x1000, 77, nil
+			},
+			func(uint64, uintptr, []byte) error { return nil },
+			func(*ids.ObjectID) error { return nil },
+			func(h uint64) { releasedHandle = h },
+			func(*ids.ObjectID) error {
+				removeCalled = true
+				return nil
+			},
+		)
+
+		require.NoError(t, err)
+		assert.Equal(t, expectedID, gotID)
+		assert.Equal(t, uint64(77), releasedHandle)
+		assert.False(t, removeCalled)
+	})
 }

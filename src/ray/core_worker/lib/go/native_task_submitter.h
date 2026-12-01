@@ -19,6 +19,8 @@
 #ifndef SRC_RAY_CORE_WORKER_LIB_GO_NATIVE_TASK_SUBMITTER_H_
 #define SRC_RAY_CORE_WORKER_LIB_GO_NATIVE_TASK_SUBMITTER_H_
 
+#include <stdbool.h>
+
 #include "ray/core_worker/lib/go/cgo_wrapper.h"
 
 #ifdef __cplusplus
@@ -94,9 +96,12 @@ typedef struct {
 //   args_count - Number of arguments
 //   num_returns - Number of return values
 //   options - Task options (can be NULL for defaults)
+//   error_out - Output parameter: pointer to error message string (NULL on success;
+//               caller must free with free() when non-NULL)
 //
 // Returns:
-//   CObjectIdArray* containing return object IDs, or NULL on failure.
+//   CObjectIdArray* containing return object IDs, or NULL when num_returns==0 or on
+//   failure (check *error_out to distinguish failure from a 0-return task).
 //   Caller is responsible for freeing the returned CObjectIdArray.
 CObjectIdArray *CNativeTaskSubmitter_SubmitTask(int language,
                                                 const char **function_descriptor,
@@ -104,7 +109,8 @@ CObjectIdArray *CNativeTaskSubmitter_SubmitTask(int language,
                                                 const CFunctionArg *args,
                                                 int args_count,
                                                 int num_returns,
-                                                const CTaskOptions *options);
+                                                const CTaskOptions *options,
+                                                char **error_out);
 
 // CNativeTaskSubmitter_CreateActor creates a new actor.
 //
@@ -115,6 +121,8 @@ CObjectIdArray *CNativeTaskSubmitter_SubmitTask(int language,
 //   args - Array of constructor arguments
 //   args_count - Number of constructor arguments
 //   options - Actor creation options (can be NULL for defaults)
+//   error_out - Output parameter: pointer to error message string (NULL on success;
+//               caller must free with free() when non-NULL)
 //
 // Returns:
 //   CByteArray* containing actor ID binary data, or NULL on failure.
@@ -124,7 +132,8 @@ CByteArray *CNativeTaskSubmitter_CreateActor(int language,
                                              int function_descriptor_count,
                                              const CFunctionArg *args,
                                              int args_count,
-                                             const CActorCreationOptions *options);
+                                             const CActorCreationOptions *options,
+                                             char **error_out);
 
 // CNativeTaskSubmitter_SubmitActorTask submits a task to an actor.
 //
@@ -138,9 +147,12 @@ CByteArray *CNativeTaskSubmitter_CreateActor(int language,
 //   args_count - Number of arguments
 //   num_returns - Number of return values
 //   options - Task options (can be NULL for defaults)
+//   error_out - Output parameter: pointer to error message string (NULL on success;
+//               caller must free with free() when non-NULL)
 //
 // Returns:
-//   CObjectIdArray* containing return object IDs, or NULL on failure.
+//   CObjectIdArray* containing return object IDs, or NULL when num_returns==0 or on
+//   failure (check *error_out to distinguish failure from a 0-return task).
 //   Caller is responsible for freeing the returned CObjectIdArray.
 CObjectIdArray *CNativeTaskSubmitter_SubmitActorTask(const char *actor_id_data,
                                                      int actor_id_size,
@@ -150,7 +162,8 @@ CObjectIdArray *CNativeTaskSubmitter_SubmitActorTask(const char *actor_id_data,
                                                      const CFunctionArg *args,
                                                      int args_count,
                                                      int num_returns,
-                                                     const CTaskOptions *options);
+                                                     const CTaskOptions *options,
+                                                     char **error_out);
 
 // CNativeTaskSubmitter_GetActor retrieves a named actor by name and namespace.
 //

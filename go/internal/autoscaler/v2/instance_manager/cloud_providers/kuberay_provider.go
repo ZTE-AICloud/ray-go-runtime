@@ -67,6 +67,12 @@ type kubeRayWorkerGroupSpec struct {
 	} `json:"scaleStrategy,omitempty"`
 }
 
+type kubeRayContainerStatus struct {
+	State struct {
+		Running *struct{} `json:"running,omitempty"`
+	} `json:"state"`
+}
+
 type kubeRayPod struct {
 	Metadata struct {
 		Name              string            `json:"name"`
@@ -76,8 +82,19 @@ type kubeRayPod struct {
 		DeletionTimestamp string            `json:"deletionTimestamp"`
 	} `json:"metadata"`
 	Status struct {
-		Phase string `json:"phase"`
+		Phase             string                   `json:"phase"`
+		ContainerStatuses []kubeRayContainerStatus `json:"containerStatuses"`
 	} `json:"status"`
+}
+
+// isPodRunning reports whether the pod's primary container is actively in the
+// running state, matching Python KubeRayProvider._is_running rather than
+// relying solely on pod.status.phase.
+func isPodRunning(pod kubeRayPod) bool {
+	if len(pod.Status.ContainerStatuses) == 0 {
+		return false
+	}
+	return pod.Status.ContainerStatuses[0].State.Running != nil
 }
 
 type kubeRayPodList struct {
@@ -280,7 +297,7 @@ func (p *KubeRayProvider) GetNonTerminated() (map[string]autoscaler.CloudInstanc
 			CloudInstanceId:  pod.Metadata.Name,
 			NodeKind:         kind,
 			NodeType:         nodeType,
-			IsRunning:        pod.Status.Phase == "Running",
+			IsRunning:        isPodRunning(pod),
 			LaunchConfigHash: launchHash,
 		}
 	}
