@@ -55,8 +55,16 @@ type EventLoggerAdapter struct {
 	source         proto.Event_SourceType // Event source type
 	sourceHostname string                 // Source hostname (auto-detected)
 	sourcePID      int32                  // Source process ID (auto-detected)
-	lock           sync.Mutex             // Protects globalContext
+	lock           sync.Mutex             // Protects globalContext and label
 	globalContext  map[string]string      // Global metadata context
+	label          string                 // Optional event label
+}
+
+// SetLabel sets the optional event label attached to emitted events.
+func (e *EventLoggerAdapter) SetLabel(label string) {
+	e.lock.Lock()
+	defer e.lock.Unlock()
+	e.label = label
 }
 
 // NewEventLoggerAdapter creates a new event logger adapter.
@@ -120,26 +128,27 @@ func (e *EventLoggerAdapter) Fatal(message string, kwargs ...map[string]string) 
 
 // emit is the core event emission method.
 func (e *EventLoggerAdapter) emit(severity proto.Event_Severity, message string, kwargs ...map[string]string) {
+	e.lock.Lock()
+	label := e.label
+	globalCtx := make(map[string]string, len(e.globalContext))
+	for k, v := range e.globalContext {
+		if v != "" && k != "" {
+			globalCtx[k] = v
+		}
+	}
+	e.lock.Unlock()
+
 	event := &proto.Event{
 		EventId:        getEventID(),
 		Timestamp:      time.Now().Unix(),
 		Message:        message,
 		Severity:       severity,
-		Label:          "", // TODO: support event types and schema in the future.
+		Label:          label,
 		SourceType:     e.source,
 		SourceHostname: e.sourceHostname,
 		SourcePid:      e.sourcePID,
-		CustomFields:   make(map[string]string),
+		CustomFields:   globalCtx,
 	}
-
-	// Attach the global context.
-	e.lock.Lock()
-	for k, v := range e.globalContext {
-		if v != "" && k != "" {
-			event.CustomFields[k] = v
-		}
-	}
-	e.lock.Unlock()
 
 	// Attach the custom fields of this call.
 	if len(kwargs) > 0 && kwargs[0] != nil {

@@ -665,3 +665,22 @@ func TestGlobalLogger(t *testing.T) {
 		t.Error("expected the global logger to record the error")
 	}
 }
+
+func TestEventLoggerAdapter_SetLabel(t *testing.T) {
+	sink := newMockLogSink()
+	adapter := NewEventLoggerAdapter(proto.Event_AUTOSCALER, logr.New(sink))
+	adapter.SetLabel("custom_event_label")
+	adapter.Info("hello labeled event")
+
+	msgs := sink.getMessages()
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(msgs))
+	}
+	var ev proto.Event
+	if err := protojson.Unmarshal([]byte(msgs[0]), &ev); err != nil {
+		t.Fatalf("unmarshal event: %v", err)
+	}
+	if ev.GetLabel() != "custom_event_label" {
+		t.Errorf("label = %q, want %q", ev.GetLabel(), "custom_event_label")
+	}
+}

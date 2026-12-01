@@ -14,6 +14,10 @@
 
 package runtime_env
 
+import (
+	"github.com/ray-project/ray/go/pkg/version"
+)
+
 // Constants related to RuntimeEnv plugins.
 const (
 	// RayRuntimeEnvClassFieldName is the plugin class-name field name.
@@ -56,10 +60,17 @@ const (
 	FieldImageURI               = "image_uri"
 )
 
-// RayCommit is the Ray commit hash.
-// It can be overridden through the RAY_COMMIT environment variable.
-// TODO: inject the current commit at build time.
-var RayCommit = ""
+// RayCommit is the Ray commit hash injected at build time via go/pkg/version
+// (empty when the binary was built without a commit stamp). It can be
+// overridden through the RAY_COMMIT environment variable.
+var RayCommit = normalizeRayCommit(version.RayCommit)
+
+func normalizeRayCommit(commit string) string {
+	if commit == "" || commit == "{{RAY_COMMIT_SHA}}" {
+		return ""
+	}
+	return commit
+}
 
 // ImageURICompatibleKeys lists the fields compatible with image_uri.
 var ImageURICompatibleKeys = []string{

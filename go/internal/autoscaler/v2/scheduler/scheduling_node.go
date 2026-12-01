@@ -174,6 +174,10 @@ func NewNodeFromInstance(
 		for k, v := range instance.RayNode.DynamicLabels {
 			labels[k] = v
 		}
+		launchHash := instance.IMInstance.LaunchConfigHash
+		if launchHash == "" {
+			launchHash = instance.LaunchConfigHash
+		}
 		return NewSchedulingNode(
 			instance.IMInstance.InstanceType,
 			cloneFloatMap(instance.RayNode.TotalResources),
@@ -184,7 +188,7 @@ func NewNodeFromInstance(
 			instance.IMInstance.Status,
 			instance.IMInstance.GetNodeId(),
 			instance.RayNode.IdleDurationMs,
-			instance.IMInstance.LaunchConfigHash,
+			launchHash,
 			instance.IMInstance.NodeKind,
 			nil,
 		)
@@ -222,13 +226,19 @@ func NewNodeFromInstance(
 		)
 	}
 
-	return FromNodeConfig(
+	node := FromNodeConfig(
 		nodeConfig,
 		Schedulable,
 		instance.IMInstance.NodeKind,
 		instance.IMInstance.InstanceId,
 		instance.IMInstance.Status,
 	)
+	if launchHash := instance.IMInstance.LaunchConfigHash; launchHash != "" {
+		node.LaunchConfigHash = launchHash
+	} else if instance.LaunchConfigHash != "" {
+		node.LaunchConfigHash = instance.LaunchConfigHash
+	}
+	return node
 }
 
 // FromNodeConfig creates a scheduling node from a node type config.

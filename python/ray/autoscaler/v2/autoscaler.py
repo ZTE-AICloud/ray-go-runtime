@@ -1,4 +1,5 @@
 import logging
+import time
 from queue import Queue
 from typing import List, Optional
 from urllib.parse import urlsplit
@@ -46,6 +47,24 @@ from ray.core.generated.autoscaler_pb2 import AutoscalingState
 from ray.exceptions import AuthenticationError
 
 logger = logging.getLogger(__name__)
+
+# Track the timestamp of the last successful reconcile round, exposed to the
+# autoscaler Prometheus metrics so that a liveness probe can detect whether the
+# reconcile loop is still making progress or has hung.
+_LAST_RECONCILE_SUCCESS_TS = 0.0
+
+
+def _mark_reconcile_success() -> None:
+    """Record the current time as the last successful reconcile round."""
+    global _LAST_RECONCILE_SUCCESS_TS
+    _LAST_RECONCILE_SUCCESS_TS = time.time()
+
+
+def _seconds_since_last_reconcile_success() -> float:
+    """Return seconds elapsed since the last successful reconcile round."""
+    if _LAST_RECONCILE_SUCCESS_TS == 0.0:
+        return float("inf")
+    return time.time() - _LAST_RECONCILE_SUCCESS_TS
 
 
 class Autoscaler:
@@ -208,7 +227,7 @@ class Autoscaler:
             self._config_reader.refresh_cached_autoscaling_config()
             autoscaling_config = self._config_reader.get_cached_autoscaling_config()
 
-            return Reconciler.reconcile(
+            result = Reconciler.reconcile(
                 instance_manager=self._instance_manager,
                 scheduler=self._scheduler,
                 cloud_provider=self._cloud_instance_provider,
@@ -223,6 +242,9 @@ class Autoscaler:
                 autoscaling_config=autoscaling_config,
                 metrics_reporter=self._metrics_reporter,
             )
+            if result is not None:
+                _mark_reconcile_success()
+            return result
         except AuthenticationError as e:
             logger.warning(f"AuthenticationError detected, restarting autoscaler: {e}")
             raise

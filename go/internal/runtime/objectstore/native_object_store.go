@@ -680,6 +680,28 @@ func (n *NativeObjectStore) nativeGetView(objectIDs []*ids.ObjectID, timeoutMs i
 	return result, nil
 }
 
+// decodeWaitResult converts a raw ready buffer and count returned by
+// CObjectStore_Wait into a Go bool slice. For a non-empty wait request,
+// CoreWorker::Wait always populates one boolean per requested ObjectID on
+// success, so a null/empty result or a mismatched length indicates a C++ error
+// (caught by CgoErrorHandler::Execute) or an allocation failure rather than an
+// empty ready set.
+func decodeWaitResult(readyPtr unsafe.Pointer, count int, expectedCount int) ([]bool, error) {
+	if expectedCount == 0 {
+		return []bool{}, nil
+	}
+	if readyPtr == nil || count != expectedCount {
+		return nil, fmt.Errorf("CObjectStore_Wait failed (got %d ready flags for %d objects)", count, expectedCount)
+	}
+
+	cFlags := unsafe.Slice((*C.bool)(readyPtr), expectedCount)
+	result := make([]bool, expectedCount)
+	for i, ready := range cFlags {
+		result[i] = bool(ready)
+	}
+	return result, nil
+}
+
 func (n *NativeObjectStore) nativeWait(objectIDs []*ids.ObjectID, numObjects int, timeoutMs int64, fetchLocal bool) ([]bool, error) {
 	if len(objectIDs) == 0 {
 		return []bool{}, nil
@@ -698,16 +720,7 @@ func (n *NativeObjectStore) nativeWait(objectIDs []*ids.ObjectID, numObjects int
 	)
 	defer C.CObjectStore_FreeWaitResult(cResult)
 
-	if cResult.count == 0 {
-		return []bool{}, nil
-	}
-
-	result := make([]bool, cResult.count)
-	for i := 0; i < int(cResult.count); i++ {
-		ready := *(*C.bool)(unsafe.Pointer(uintptr(unsafe.Pointer(cResult.ready)) + uintptr(i)*unsafe.Sizeof(*cResult.ready)))
-		result[i] = bool(ready)
-	}
-	return result, nil
+	return decodeWaitResult(unsafe.Pointer(cResult.ready), int(cResult.count), len(objectIDs))
 }
 
 func (n *NativeObjectStore) nativeDelete(objectIDs []*ids.ObjectID, localOnly bool) error {

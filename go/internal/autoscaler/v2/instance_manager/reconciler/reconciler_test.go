@@ -1572,3 +1572,104 @@ func TestTerminateRayInstallingInstancesMaxWorkers(t *testing.T) {
 func uint64ptr(v uint64) *uint64 {
 	return &v
 }
+
+func TestReconcile_PropagatesCloudInstanceLaunchConfigHashToTerminateOutdated(t *testing.T) {
+	storage := instance_manager.NewInMemoryStorage()
+	instStorage := instance_manager.NewInstanceStorage("test-cluster", storage)
+	im := instance_manager.NewInstanceManager(instStorage, nil)
+	realSched := scheduler.NewResourceDemandScheduler(nil)
+	rec := NewReconciler(im, realSched, nil, nil, nil)
+
+	asConfig := &instance_manager.AutoscalingConfig{
+		Configs: map[string]interface{}{
+			"provider": map[string]interface{}{
+				"type":                        "kuberay",
+				"disable_launch_config_check": false,
+			},
+			"head_node_type": "head_type",
+			"max_workers":    4,
+			"available_node_types": map[string]interface{}{
+				"head_type": map[string]interface{}{
+					"resources":   map[string]interface{}{"CPU": 1},
+					"max_workers": 0,
+					"node_config": map[string]interface{}{"role": "head"},
+				},
+				"worker_type": map[string]interface{}{
+					"resources":   map[string]interface{}{"CPU": 2},
+					"min_workers": 0,
+					"max_workers": 4,
+					"node_config": map[string]interface{}{"version": "v2"},
+				},
+			},
+		},
+	}
+	currentWorkerHash := asConfig.GetNodeTypeConfigs()["worker_type"].LaunchConfigHash
+	require.NotEmpty(t, currentWorkerHash)
+
+	headCloudID := "c-head"
+	workerOutdatedCloudID := "c-worker-old"
+	workerFreshCloudID := "c-worker-new"
+	headNodeID := "0101"
+	workerOutdatedNodeID := "0202"
+	workerFreshNodeID := "0303"
+	headKind := proto.NodeKind_HEAD
+	workerKind := proto.NodeKind_WORKER
+	headType := "head_type"
+	workerType := "worker_type"
+
+	// Seed head + 2 running workers with empty IMInstance.LaunchConfigHash.
+	res := instStorage.UpsertInstance(&proto.Instance{
+		InstanceId:      "i-head",
+		InstanceType:    headType,
+		CloudInstanceId: &headCloudID,
+		NodeId:          &headNodeID,
+		NodeKind:        headKind,
+		Status:          proto.Instance_RAY_RUNNING,
+	}, nil, nil)
+	require.True(t, res.Success)
+	res = instStorage.UpsertInstance(&proto.Instance{
+		InstanceId:      "i-old",
+		InstanceType:    workerType,
+		CloudInstanceId: &workerOutdatedCloudID,
+		NodeId:          &workerOutdatedNodeID,
+		NodeKind:        workerKind,
+		Status:          proto.Instance_RAY_RUNNING,
+	}, nil, nil)
+	require.True(t, res.Success)
+	res = instStorage.UpsertInstance(&proto.Instance{
+		InstanceId:      "i-new",
+		InstanceType:    workerType,
+		CloudInstanceId: &workerFreshCloudID,
+		NodeId:          &workerFreshNodeID,
+		NodeKind:        workerKind,
+		Status:          proto.Instance_RAY_RUNNING,
+	}, nil, nil)
+	require.True(t, res.Success)
+
+	headNodeBytes, _ := hex.DecodeString(headNodeID)
+	oldNodeBytes, _ := hex.DecodeString(workerOutdatedNodeID)
+	newNodeBytes, _ := hex.DecodeString(workerFreshNodeID)
+
+	_, err := rec.Reconcile(&autoscaler.ReconcileArgs{
+		AutoscalingConfig: asConfig,
+		RayClusterResourceState: &proto.ClusterResourceState{
+			ClusterResourceStateVersion: 1,
+			NodeStates: []*proto.NodeState{
+				{NodeId: headNodeBytes, InstanceId: headCloudID, Status: proto.NodeStatus_RUNNING, RayNodeTypeName: headType, TotalResources: map[string]float64{"CPU": 1}, AvailableResources: map[string]float64{"CPU": 1}},
+				{NodeId: oldNodeBytes, InstanceId: workerOutdatedCloudID, Status: proto.NodeStatus_RUNNING, RayNodeTypeName: workerType, TotalResources: map[string]float64{"CPU": 2}, AvailableResources: map[string]float64{"CPU": 2}},
+				{NodeId: newNodeBytes, InstanceId: workerFreshCloudID, Status: proto.NodeStatus_RUNNING, RayNodeTypeName: workerType, TotalResources: map[string]float64{"CPU": 2}, AvailableResources: map[string]float64{"CPU": 2}},
+			},
+		},
+		NonTerminatedCloudInstances: map[string]autoscaler.CloudInstance{
+			headCloudID:           {CloudInstanceId: headCloudID, NodeKind: headKind, NodeType: headType, IsRunning: true},
+			workerOutdatedCloudID: {CloudInstanceId: workerOutdatedCloudID, NodeKind: workerKind, NodeType: workerType, IsRunning: true, LaunchConfigHash: "stale-hash-v1"},
+			workerFreshCloudID:    {CloudInstanceId: workerFreshCloudID, NodeKind: workerKind, NodeType: workerType, IsRunning: true, LaunchConfigHash: currentWorkerHash},
+		},
+	})
+	require.NoError(t, err)
+
+	instances := getInstances(t, instStorage)
+	assert.Equal(t, proto.Instance_RAY_STOP_REQUESTED, instances["i-old"].Status)
+	assert.Equal(t, proto.Instance_RAY_RUNNING, instances["i-new"].Status)
+	assert.Equal(t, proto.Instance_RAY_RUNNING, instances["i-head"].Status)
+}

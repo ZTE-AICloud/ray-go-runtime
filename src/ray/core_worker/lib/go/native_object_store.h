@@ -220,9 +220,10 @@ int CObjectStore_SealExisting(const char *object_id_data,
 //   timeout_ms - Timeout in milliseconds (-1 for infinite wait)
 //
 // Returns:
-//   Pointer to CObjectArray containing the retrieved objects, or empty array on failure.
-//   Caller is responsible for freeing the returned CObjectArray by calling
-//   CObjectStore_FreeObjectArray.
+//   Pointer to CObjectArray containing the retrieved objects, a heap-allocated empty
+//   array when count <= 0 or no valid IDs are provided, or NULL on C++ failure (e.g.
+//   timeout or object-store error). Caller is responsible for freeing non-NULL results
+//   by calling CObjectStore_FreeObjectArray.
 CObjectArray *CObjectStore_Get(const char **object_ids,
                                int *object_id_sizes,
                                int count,
@@ -232,9 +233,11 @@ CObjectArray *CObjectStore_Get(const char **object_ids,
 // view's data pointer points directly at the backing buffer (plasma shared
 // memory when applicable) WITHOUT copying, and its buffer handle owns a
 // shared_ptr<ray::Buffer> that keeps that memory alive. The caller must free
-// the array with CObjectStore_FreeObjectViewArray.
+// non-NULL arrays with CObjectStore_FreeObjectViewArray.
 //
-// Objects that could not be retrieved have data == NULL and buffer_handle == 0.
+// Returns a heap-allocated empty array when count <= 0 or no valid IDs are provided,
+// or NULL on C++ failure (e.g. timeout or object-store error). Objects that could not
+// be retrieved have data == NULL and buffer_handle == 0.
 CObjectViewArray *CObjectStore_GetView(const char **object_ids,
                                        int *object_id_sizes,
                                        int count,

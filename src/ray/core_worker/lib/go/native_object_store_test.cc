@@ -19,8 +19,13 @@
 #include "ray/core_worker/lib/go/native_object_store.h"
 
 #include <cstdlib>
+#include <stdexcept>
 
+#include "ray/common/id.h"
+#include "ray/common/status.h"
 #include "ray/core_worker/lib/go/cgo_wrapper.h"
+#include "ray/core_worker/lib/go/object_store_ops.h"
+#include "ray/core_worker/lib/go/object_store_provider.h"
 
 // ============================================================================
 // Mock implementation of Go CGO callback functions
@@ -411,6 +416,105 @@ TEST(NativeObjectStoreCreateSealTest, WriteDataCopiesBytes) {
   ASSERT_EQ(rc, 0);
   EXPECT_EQ(0, memcmp(buf, "hello", 5));
   EXPECT_EQ(0, buf[5]);  // untouched tail
+}
+
+// ============================================================================
+// Error Propagation Tests
+// ============================================================================
+
+namespace {
+
+class ThrowingObjectStoreProvider : public ray::go::IObjectStoreProvider {
+ public:
+  explicit ThrowingObjectStoreProvider(std::string message)
+      : message_(std::move(message)) {}
+
+  ray::core::CoreWorker &GetCoreWorker() override { throw std::runtime_error(message_); }
+
+  bool IsInitialized() const override { return true; }
+
+ private:
+  std::string message_;
+};
+
+class ScopedObjectStoreProvider {
+ public:
+  explicit ScopedObjectStoreProvider(
+      std::shared_ptr<ray::go::IObjectStoreProvider> provider) {
+    ray::go::ObjectStoreOperations::SetCoreWorkerProvider(std::move(provider));
+  }
+
+  ~ScopedObjectStoreProvider() {
+    ray::go::ObjectStoreOperations::SetCoreWorkerProvider(
+        std::make_shared<ray::go::DefaultObjectStoreProvider>());
+  }
+};
+
+}  // namespace
+
+TEST(ObjectStoreOpsErrorPropagationTest, CheckStatusOrThrowAllowsOK) {
+  EXPECT_NO_THROW(
+      ray::go::ObjectStoreOperations::CheckStatusOrThrow("Get", ray::Status::OK()));
+}
+
+TEST(ObjectStoreOpsErrorPropagationTest, CheckStatusOrThrowThrowsOnRecoverableErrors) {
+  const std::vector<std::pair<const char *, ray::Status>> cases = {
+      {"Get", ray::Status::TimedOut("Get timed out: some object(s) not ready.")},
+      {"Put", ray::Status::ObjectStoreFull("plasma store full")},
+      {"Wait", ray::Status::ObjectUnknownOwner("unknown owner")},
+      {"Wait", ray::Status::Invalid("Duplicate object IDs not supported in wait.")},
+      {"Delete", ray::Status::IOError("raylet disconnected")},
+      {"SealOwned", ray::Status::ObjectNotFound("missing object")},
+      {"SealExisting", ray::Status::ObjectNotFound("missing object")},
+      {"GetOwnerAddress", ray::Status::ObjectUnknownOwner("owner not found")},
+      {"GetOwnershipInfo", ray::Status::ObjectUnknownOwner("owner info missing")},
+  };
+
+  for (const auto &entry : cases) {
+    const char *op_name = entry.first;
+    const ray::Status &status = entry.second;
+    try {
+      ray::go::ObjectStoreOperations::CheckStatusOrThrow(op_name, status);
+      FAIL() << "Expected std::runtime_error for " << op_name << ": "
+             << status.ToString();
+    } catch (const std::runtime_error &e) {
+      std::string msg(e.what());
+      EXPECT_NE(msg.find(op_name), std::string::npos) << msg;
+      EXPECT_NE(msg.find(status.message()), std::string::npos) << msg;
+    }
+  }
+}
+
+TEST(NativeObjectStoreErrorBoundaryTest, CgoEntryPointsReturnErrorsWithoutAborting) {
+  ScopedObjectStoreProvider guard(std::make_shared<ThrowingObjectStoreProvider>(
+      "Get failed: TimedOut: Get timed out: some object(s) not ready."));
+
+  const std::string id_bin = ray::ObjectID::FromRandom().Binary();
+  const char *ids[1] = {id_bin.data()};
+  int sizes[1] = {static_cast<int>(id_bin.size())};
+
+  EXPECT_EQ(CObjectStore_Get(ids, sizes, 1, 1000), nullptr);
+  EXPECT_EQ(CObjectStore_GetView(ids, sizes, 1, 1000), nullptr);
+
+  CWaitResult wait_res = CObjectStore_Wait(ids, sizes, 1, 1, 1000, true);
+  EXPECT_EQ(wait_res.ready, nullptr);
+  EXPECT_EQ(wait_res.count, 0);
+
+  CObjectReference put_res = CObjectStore_Put("payload", 7, nullptr, 0, nullptr, 0);
+  EXPECT_EQ(put_res.data, nullptr);
+  EXPECT_EQ(put_res.size, 0);
+
+  EXPECT_EQ(CObjectStore_SealOwned(id_bin.data(), sizes[0], nullptr, 0), -1);
+  EXPECT_EQ(CObjectStore_SealExisting(id_bin.data(), sizes[0], nullptr, 0), -1);
+  EXPECT_EQ(CObjectStore_Delete(ids, sizes, 1, false), -1);
+
+  CObjectReference owner_res = CObjectStore_GetOwnerAddress(id_bin.data(), sizes[0]);
+  EXPECT_EQ(owner_res.data, nullptr);
+  EXPECT_EQ(owner_res.size, 0);
+
+  CObjectReference info_res = CObjectStore_GetOwnershipInfo(id_bin.data(), sizes[0]);
+  EXPECT_EQ(info_res.data, nullptr);
+  EXPECT_EQ(info_res.size, 0);
 }
 
 // ============================================================================

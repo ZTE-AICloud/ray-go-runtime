@@ -191,7 +191,7 @@ func (h *TaskEventsHead) ReconcileOnce(ctx context.Context) {
 			if tsNs <= 0 {
 				tsNs = now.UnixNano()
 			}
-			msg := fmt.Sprintf("Job %s exited while task was still non-terminal.", hex.EncodeToString(job.GetJobId()))
+			msg := fmt.Sprintf("Job finishes (%s) as driver exits. Marking all non-terminal tasks as failed.", hex.EncodeToString(job.GetJobId()))
 			if n := h.store.MarkJobTasksFailed(job.GetJobId(), tsNs, msg); n > 0 {
 				log.Log.V(1).Info("task_events: reconciled non-terminal tasks for dead job",
 					"job_id", hex.EncodeToString(job.GetJobId()), "count", n)
@@ -234,10 +234,8 @@ func (h *TaskEventsHead) ReconcileOnce(ctx context.Context) {
 			if tsNs <= 0 {
 				tsNs = now.UnixNano()
 			}
-			msg := worker.GetExitDetail()
-			if msg == "" {
-				msg = fmt.Sprintf("Worker %s died while task was running.", hex.EncodeToString(workerID))
-			}
+			msg := fmt.Sprintf("Worker running the task (%s) died with exit_type: %d with error_message: %s",
+				hex.EncodeToString(workerID), int32(worker.GetExitType()), worker.GetExitDetail())
 			deadWorkers[string(workerID)] = DeadWorkerInfo{TsNs: tsNs, ErrMsg: msg}
 		}
 		if n := h.store.MarkWorkersTasksFailed(deadWorkers); n > 0 {

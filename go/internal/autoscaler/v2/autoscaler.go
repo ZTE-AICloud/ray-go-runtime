@@ -17,8 +17,10 @@ package v2
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ray-project/ray/go/internal/autoscaler"
@@ -64,14 +66,28 @@ const clusterResourceStateTimeoutS = 10 * time.Second
 // UpdateAutoscalingState collects the current cluster state and drives one
 // reconciliation.
 type Autoscaler struct {
-	gcsClient             gcs.Client
-	configReader          instance_manager.IConfigReader
-	cloudProvider         autoscaler.ICloudInstanceProvider
-	reconciler            IReconciler
-	rayStopper            *subscribers.RayStopper           // Ray-stop subscriber, created and registered by NewAutoscaler
-	rayInstaller          *subscribers.ThreadedRayInstaller // Ray-install subscriber, created and registered by NewAutoscaler
-	rayStopErrorsQueue    chan error
-	rayInstallErrorsQueue chan error
+	gcsClient              gcs.Client
+	configReader           instance_manager.IConfigReader
+	cloudProvider          autoscaler.ICloudInstanceProvider
+	reconciler             IReconciler
+	rayStopper             *subscribers.RayStopper           // Ray-stop subscriber, created and registered by NewAutoscaler
+	rayInstaller           *subscribers.ThreadedRayInstaller // Ray-install subscriber, created and registered by NewAutoscaler
+	rayStopErrorsQueue     chan error
+	rayInstallErrorsQueue  chan error
+	lastReconcileSuccessNs atomic.Int64
+}
+
+// SecondsSinceLastReconcileSuccess returns the elapsed seconds since the last
+// successful reconcile round, or +Inf if no round has succeeded yet.
+func (a *Autoscaler) SecondsSinceLastReconcileSuccess() float64 {
+	if a == nil {
+		return math.Inf(1)
+	}
+	ts := a.lastReconcileSuccessNs.Load()
+	if ts == 0 {
+		return math.Inf(1)
+	}
+	return time.Since(time.Unix(0, ts)).Seconds()
 }
 
 // NewAutoscaler assembles all the long-lived collaborators and creates the Autoscaler.
@@ -105,6 +121,7 @@ func NewAutoscaler(
 	if err != nil {
 		return nil, fmt.Errorf("failed to init cloud instance provider: %w", err)
 	}
+	syncProviderLaunchConfigHashes(cloudProvider, config)
 
 	// Create the subscriber error queues (written by RayStopper/ThreadedRayInstaller,
 	// drained by the Autoscaler every round). Corresponds to the Python __init__
@@ -222,8 +239,7 @@ func initCloudInstanceProvider(
 // subscriber and the Ray-install subscriber (nil when not registered) that
 // NewAutoscaler needs to finish the assembly.
 // The error queues are created and injected by NewAutoscaler;
-// RayStopper/ThreadedRayInstaller report Ray stop/install failures through them;
-// for the GCS DrainNodes call of the Ray stop path see the TODO in ray_stopper.go.
+// RayStopper/ThreadedRayInstaller report Ray stop/install failures through them.
 func initInstanceManager(
 	sessionName string,
 	cloudProvider autoscaler.ICloudInstanceProvider,
@@ -323,6 +339,9 @@ func (a *Autoscaler) UpdateAutoscalingState() (*proto.AutoscalingState, error) {
 		log.Log.Error(err, "Failed to update autoscaling state.")
 		return nil, nil
 	}
+	if state != nil {
+		a.lastReconcileSuccessNs.Store(time.Now().UnixNano())
+	}
 	return state, nil
 }
 
@@ -357,6 +376,7 @@ func (a *Autoscaler) updateAutoscalingState() (*proto.AutoscalingState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get cached autoscaling config: %w", err)
 	}
+	syncProviderLaunchConfigHashes(a.cloudProvider, autoscalingConfig)
 
 	// Fetch the non-terminated cloud instances and the asynchronous errors
 	// accumulated by the cloud provider.
@@ -389,4 +409,22 @@ func drainErrors(queue chan error) []error {
 			return errors
 		}
 	}
+}
+
+func syncProviderLaunchConfigHashes(provider autoscaler.ICloudInstanceProvider, cfg *instance_manager.AutoscalingConfig) {
+	if provider == nil || cfg == nil {
+		return
+	}
+	aware, ok := provider.(autoscaler.LaunchConfigHashAware)
+	if !ok {
+		return
+	}
+	nodeTypeConfigs := cfg.GetNodeTypeConfigs()
+	hashes := make(map[string]string, len(nodeTypeConfigs))
+	for nodeType, ntc := range nodeTypeConfigs {
+		if ntc != nil && ntc.LaunchConfigHash != "" {
+			hashes[nodeType] = ntc.LaunchConfigHash
+		}
+	}
+	aware.SetLaunchConfigHashes(hashes)
 }

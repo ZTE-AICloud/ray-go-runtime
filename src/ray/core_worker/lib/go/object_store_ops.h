@@ -23,6 +23,7 @@
 
 #include "ray/common/id.h"
 #include "ray/common/ray_object.h"
+#include "ray/common/status.h"
 #include "ray/core_worker/core_worker.h"
 #include "ray/core_worker/core_worker_options.h"
 #include "ray/core_worker/core_worker_process.h"
@@ -63,6 +64,15 @@ class ObjectStoreOperations {
    * @return Reference to IObjectStoreProvider
    */
   static IObjectStoreProvider &GetCoreWorkerProvider();
+
+  /**
+   * Convert a non-OK Ray status from an object store operation into a
+   * std::runtime_error instead of aborting the process.
+   * @param op_name Operation name included in the exception message
+   * @param status Ray status returned by CoreWorker
+   * @throws std::runtime_error when !status.ok()
+   */
+  static void CheckStatusOrThrow(const char *op_name, const ray::Status &status);
 
   // ============================================================================
   // Business Logic Methods

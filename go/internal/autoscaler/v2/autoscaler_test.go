@@ -17,6 +17,7 @@ package v2
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/ray-project/ray/go/internal/autoscaler"
@@ -373,4 +374,73 @@ func TestHeadNodeIPFromGcsAddress(t *testing.T) {
 	assert.Equal(t, "127.0.0.1", headNodeIPFromGcsAddress("127.0.0.1:6379"))
 	assert.Equal(t, "10.0.0.1", headNodeIPFromGcsAddress("10.0.0.1"))
 	assert.Equal(t, "::1", headNodeIPFromGcsAddress("[::1]:6379"))
+}
+
+type fakeHashAwareProvider struct {
+	fakeCloudProvider
+	received map[string]string
+}
+
+func (f *fakeHashAwareProvider) SetLaunchConfigHashes(hashes map[string]string) {
+	f.received = hashes
+}
+
+func TestSyncProviderLaunchConfigHashes(t *testing.T) {
+	asConfig, err := instance_manager.NewAutoscalingConfig(map[string]interface{}{
+		"provider": map[string]interface{}{
+			"type":       "local",
+			"head_ip":    "127.0.0.1",
+			"worker_ips": []interface{}{"127.0.0.2"},
+		},
+		"head_node_type": "local.cluster.node",
+		"max_workers":    1,
+	}, true)
+	assert.NoError(t, err)
+
+	provider := &fakeHashAwareProvider{}
+	syncProviderLaunchConfigHashes(provider, asConfig)
+
+	expected := asConfig.GetNodeTypeConfigs()["local.cluster.node"].LaunchConfigHash
+	assert.NotEmpty(t, expected)
+	assert.Equal(t, expected, provider.received["local.cluster.node"])
+}
+
+func TestAutoscalerLastReconcileSuccessAge(t *testing.T) {
+	as := &Autoscaler{
+		gcsClient:     newFakeGcsReply(1),
+		configReader:  &fakeConfigReader{config: &instance_manager.AutoscalingConfig{}},
+		cloudProvider: &fakeCloudProvider{},
+		reconciler: &fakeReconciler{
+			returnState: &proto.AutoscalingState{LastSeenClusterResourceStateVersion: 1},
+		},
+	}
+
+	assert.True(t, math.IsInf(as.SecondsSinceLastReconcileSuccess(), 1))
+
+	promMetrics, err := autoscaler.NewAutoscalerPrometheusMetrics("test-session")
+	assert.NoError(t, err)
+	promMetrics.RegisterLastReconcileSuccessAge(as.SecondsSinceLastReconcileSuccess)
+
+	state, err := as.UpdateAutoscalingState()
+	assert.NoError(t, err)
+	assert.NotNil(t, state)
+
+	age := as.SecondsSinceLastReconcileSuccess()
+	assert.False(t, math.IsInf(age, 1))
+	assert.GreaterOrEqual(t, age, 0.0)
+	assert.Less(t, age, 10.0)
+
+	families, err := promMetrics.Registry.Gather()
+	assert.NoError(t, err)
+	found := false
+	for _, mf := range families {
+		if mf.GetName() == "autoscaler_last_reconcile_success_age" {
+			found = true
+			assert.Len(t, mf.GetMetric(), 1)
+			v := mf.GetMetric()[0].GetGauge().GetValue()
+			assert.False(t, math.IsInf(v, 1))
+			assert.GreaterOrEqual(t, v, 0.0)
+		}
+	}
+	assert.True(t, found, "autoscaler_last_reconcile_success_age metric not found in registry")
 }

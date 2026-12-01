@@ -177,7 +177,7 @@ func currentRayPipSpecifier() (string, error) {
 
 	// Check whether this is a locally built version from source.
 	rayCommit := getRayCommit()
-	if rayCommit == "{{RAY_COMMIT_SHA}}" {
+	if rayCommit == "" || rayCommit == "{{RAY_COMMIT_SHA}}" {
 		if os.Getenv("RAY_RUNTIME_ENV_LOCAL_DEV_MODE") != "1" {
 			log.Log.Info("Current Ray version could not be detected, most likely because you have manually built Ray from source. " +
 				"To use runtime_env in this case, set the environment variable RAY_RUNTIME_ENV_LOCAL_DEV_MODE=1.")
@@ -196,10 +196,10 @@ func currentRayPipSpecifier() (string, error) {
 }
 
 type pythonRayMetadata struct {
-	Version        string `json:"version"`
-	Commit         string `json:"commit"`
-	WheelFilename  string `json:"wheel_filename"`
-	MasterWheelURL string `json:"master_wheel_url"`
+	Version         string `json:"version"`
+	Commit          string `json:"commit"`
+	WheelFilename   string `json:"wheel_filename"`
+	MasterWheelURL  string `json:"master_wheel_url"`
 	ReleaseWheelURL string `json:"release_wheel_url"`
 }
 

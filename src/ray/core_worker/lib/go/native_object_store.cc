@@ -648,7 +648,7 @@ extern "C" CObjectArray *CObjectStore_Get(const char **object_ids,
 
     // Call business logic
     auto &ops = ray::go::ObjectStoreOperations::GetInstance();
-    auto objects = ops.Get(ids, static_cast<int>(timeout_ms));
+    auto objects = ops.Get(ids, static_cast<int64_t>(timeout_ms));
 
     // Convert to C type - return pointer directly, not dereferenced
     return CreateCObjectArray(objects);
@@ -689,7 +689,7 @@ extern "C" CObjectViewArray *CObjectStore_GetView(const char **object_ids,
 
     // Call business logic
     auto &ops = ray::go::ObjectStoreOperations::GetInstance();
-    auto objects = ops.Get(ids, static_cast<int>(timeout_ms));
+    auto objects = ops.Get(ids, static_cast<int64_t>(timeout_ms));
 
     // Allocate the view array. Each view carries a direct data pointer into the
     // backing buffer plus a handle owning a shared_ptr<Buffer>; no memcpy of
