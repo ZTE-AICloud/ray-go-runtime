@@ -151,6 +151,7 @@ func (r *ReportHead) Healthy() bool { return true }
 
 // RegisterHTTP registers the reporter routes.
 func (r *ReportHead) RegisterHTTP(mux *http.ServeMux) error {
+	mux.HandleFunc("GET /api/profiling_enabled", r.handleProfilingEnabled)
 	mux.HandleFunc("GET /api/v0/cluster_metadata", r.handleClusterMetadata)
 	mux.HandleFunc("GET /api/cluster_status", r.handleClusterStatus)
 	mux.HandleFunc("GET /api/gcs_healthz", r.handleGCSHealthz)

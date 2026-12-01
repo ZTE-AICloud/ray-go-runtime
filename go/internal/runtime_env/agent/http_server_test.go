@@ -230,3 +230,72 @@ func TestHTTPServer_Start(t *testing.T) {
 	// Cancel immediately to trigger shutdown.
 	cancel()
 }
+
+func TestHTTPServer_TokenAuthMiddleware(t *testing.T) {
+	mockService := &MockRuntimeEnvAgentService{}
+	server := NewHTTPServer(":0", mockService)
+
+	reqProto := &runtime_env_agent_pb.GetRuntimeEnvsInfoRequest{}
+	body, err := proto.Marshal(reqProto)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+
+	t.Run("token mode enforces authentication", func(t *testing.T) {
+		t.Setenv("RAY_AUTH_MODE", "token")
+		t.Setenv("RAY_AUTH_TOKEN", "agent-secret")
+
+		// Missing token -> 401.
+		rec := httptest.NewRecorder()
+		server.server.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/get_runtime_envs_info", bytes.NewReader(body)))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("missing token = %d, want 401", rec.Code)
+		}
+
+		// Invalid token -> 403.
+		req := httptest.NewRequest(http.MethodPost, "/get_runtime_envs_info", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer wrong")
+		rec = httptest.NewRecorder()
+		server.server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("invalid token = %d, want 403", rec.Code)
+		}
+
+		// Valid Bearer token -> 200.
+		req = httptest.NewRequest(http.MethodPost, "/get_runtime_envs_info", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer agent-secret")
+		rec = httptest.NewRecorder()
+		server.server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid Bearer = %d, want 200", rec.Code)
+		}
+
+		// Valid X-Ray-Authorization token -> 200.
+		req = httptest.NewRequest(http.MethodPost, "/get_runtime_envs_info", bytes.NewReader(body))
+		req.Header.Set("X-Ray-Authorization", "Bearer agent-secret")
+		rec = httptest.NewRecorder()
+		server.server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid X-Ray-Authorization = %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("disabled mode rejects unexpected auth header and allows normal requests", func(t *testing.T) {
+		t.Setenv("RAY_AUTH_MODE", "disabled")
+
+		req := httptest.NewRequest(http.MethodPost, "/get_runtime_envs_info", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer agent-secret")
+		rec := httptest.NewRecorder()
+		server.server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unexpected auth header when disabled = %d, want 401", rec.Code)
+		}
+
+		req = httptest.NewRequest(http.MethodPost, "/get_runtime_envs_info", bytes.NewReader(body))
+		rec = httptest.NewRecorder()
+		server.server.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("normal request when disabled = %d, want 200", rec.Code)
+		}
+	})
+}

@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ray-project/ray/go/internal/dashboard/auth"
 	runtime_env_agent_pb "github.com/ray-project/ray/go/proto"
 )
 
@@ -122,7 +123,7 @@ func NewHTTPServer(addr string, service RuntimeEnvAgentServiceInterface) *HTTPSe
 
 	s.server = &http.Server{
 		Addr:    addr,
-		Handler: mux,
+		Handler: auth.WithTokenAuth(nil, nil, mux),
 	}
 	return s
 }

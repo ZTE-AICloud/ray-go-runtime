@@ -1066,3 +1066,49 @@ func TestPackageEndpointsInvalidProtocol(t *testing.T) {
 		t.Fatalf("invalid protocol must not be stored, got %q", got)
 	}
 }
+
+func TestJobEndpointsRedactRuntimeEnvForBrowser(t *testing.T) {
+	mock := newMockGCS()
+	driver := sampleDriverTable("0101", "default", nil, false)
+	driver.Config.RuntimeEnvInfo = &proto.RuntimeEnvInfo{
+		SerializedRuntimeEnv: `{"env_vars":{"JOB_TOKEN":"job-secret-123"}}`,
+	}
+	mock.jobInfo = []*proto.JobTableData{driver}
+	j, stop := newJobHead(t, mock)
+	defer stop()
+
+	mux := http.NewServeMux()
+	if err := j.RegisterHTTP(mux); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(head.EnvDashboardRedactRuntimeEnv, "1")
+
+	for _, path := range []string{"/api/jobs/", "/api/jobs/0101"} {
+		// Browser request -> redacted.
+		browserReq := httptest.NewRequest(http.MethodGet, path, nil)
+		browserReq.Header.Set("User-Agent", "Mozilla/5.0")
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, browserReq)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s browser status = %d, want 200", path, rr.Code)
+		}
+		if strings.Contains(rr.Body.String(), "job-secret-123") {
+			t.Fatalf("GET %s browser response leaked secret: %s", path, rr.Body.String())
+		}
+		if !strings.Contains(rr.Body.String(), head.RedactedPlaceholder) {
+			t.Fatalf("GET %s browser response missing placeholder: %s", path, rr.Body.String())
+		}
+
+		// Non-browser request -> plaintext preserved.
+		cliReq := httptest.NewRequest(http.MethodGet, path, nil)
+		cliReq.Header.Set("User-Agent", "ray-cli")
+		rr = httptest.NewRecorder()
+		mux.ServeHTTP(rr, cliReq)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s cli status = %d, want 200", path, rr.Code)
+		}
+		if !strings.Contains(rr.Body.String(), "job-secret-123") {
+			t.Fatalf("GET %s cli response should preserve plaintext: %s", path, rr.Body.String())
+		}
+	}
+}

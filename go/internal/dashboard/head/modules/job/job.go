@@ -357,6 +357,17 @@ func (h *JobHead) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 	head.WriteRawJSON(w, http.StatusOK, resp)
 }
 
+// jobDetailsForResponse returns jd with its runtime_env redacted when redact is
+// true, without mutating the original JobDetails.
+func jobDetailsForResponse(jd *JobDetails, redact bool) *JobDetails {
+	if !redact || jd == nil || jd.RuntimeEnv == nil {
+		return jd
+	}
+	cp := *jd
+	cp.RuntimeEnv = head.RedactRuntimeEnvMap(jd.RuntimeEnv)
+	return &cp
+}
+
 // handleGetJobInfo serves GET /api/jobs/{id}, aligned with JobHead.get_job_info.
 func (h *JobHead) handleGetJobInfo(w http.ResponseWriter, r *http.Request) {
 	jobOrSubmissionID := r.PathValue("job_or_submission_id")
@@ -369,7 +380,7 @@ func (h *JobHead) handleGetJobInfo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Job %s does not exist", jobOrSubmissionID), http.StatusNotFound)
 		return
 	}
-	head.WriteRawJSON(w, http.StatusOK, job)
+	head.WriteRawJSON(w, http.StatusOK, jobDetailsForResponse(job, head.ShouldRedactRuntimeEnv(r)))
 }
 
 // handleListJobs serves GET /api/jobs/, aligned with JobHead.list_jobs: it
@@ -385,6 +396,13 @@ func (h *JobHead) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if head.ShouldRedactRuntimeEnv(r) {
+		redacted := make([]*JobDetails, len(items))
+		for i, item := range items {
+			redacted[i] = jobDetailsForResponse(item, true)
+		}
+		items = redacted
 	}
 	head.WriteRawJSON(w, http.StatusOK, items)
 }

@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//  http://www.apache.org/licenses/LICENSE-2.0
+//	http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -527,6 +527,11 @@ func (h *ServeHead) handleGetApplications(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Failed to get a response from the controller. The GCS may be down, please retry later: "+err.Error(),
 			http.StatusServiceUnavailable)
 		return
+	}
+	if head.ShouldRedactRuntimeEnv(r) {
+		if redacted, ok := head.RedactRuntimeEnvDeep(details).(map[string]interface{}); ok {
+			details = redacted
+		}
 	}
 	head.WriteRawJSON(w, http.StatusOK, details)
 }

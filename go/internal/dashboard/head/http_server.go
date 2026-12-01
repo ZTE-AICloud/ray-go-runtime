@@ -1103,6 +1103,9 @@ var endpointNames = map[string]map[string]string{
 	"/api/v0/runtime_envs": {
 		"GET": "list_runtime_envs",
 	},
+	"/api/v0/runtime_env_redaction": {
+		"GET": "runtime_env_redaction",
+	},
 	"/api/v0/logs": {
 		"GET": "list_logs",
 	},
@@ -1142,6 +1145,9 @@ var endpointNames = map[string]map[string]string{
 		"GET": "dump",
 	},
 	// reporter_head.py
+	"/api/profiling_enabled": {
+		"GET": "profiling_enabled",
+	},
 	"/api/v0/cluster_metadata": {
 		"GET": "get_cluster_metadata",
 	},

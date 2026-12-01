@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/procfs"
+	"github.com/ray-project/ray/go/internal/dashboard/auth"
 	"github.com/ray-project/ray/go/pkg/log"
 	"github.com/ray-project/ray/go/pkg/version"
 )
@@ -297,7 +298,7 @@ func (m *MetricsRegistry) Start(ctx context.Context, host string, port int) erro
 	mux.Handle("/metrics", handler)
 	m.server = &http.Server{
 		Addr:    net.JoinHostPort(host, fmt.Sprintf("%d", port)),
-		Handler: mux,
+		Handler: auth.MetricsAuthMiddleware(mux),
 		// Timeouts prevent slow/idle clients from leaking goroutines.
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,

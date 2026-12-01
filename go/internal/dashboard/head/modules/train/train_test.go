@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -622,4 +623,71 @@ func mustHex(t *testing.T, s string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestTrainRunsRedactRuntimeEnvForBrowser(t *testing.T) {
+	mock := newMockGCS()
+	driver := sampleDriverTable("0101", map[string]string{})
+	driver.Config.RuntimeEnvInfo = &proto.RuntimeEnvInfo{
+		SerializedRuntimeEnv: `{"env_vars":{"JOB_SECRET":"train-job-secret"}}`,
+	}
+	mock.jobInfo = []*proto.JobTableData{driver}
+	h, stop := newTrainHead(t, mock)
+	defer stop()
+
+	fa := newFakeStateActor()
+	fa.trainRuns = map[string]interface{}{
+		"run1": map[string]interface{}{
+			"id": "run1", "name": "train run", "job_id": "0101",
+			"controller_actor_id": "aa01",
+			"status":              "RUNNING", "status_detail": "",
+			"start_time_ns": int64(2000), "end_time_ns": nil,
+			"run_settings": map[string]interface{}{
+				"run_config": map[string]interface{}{
+					"worker_runtime_env": map[string]interface{}{
+						"env_vars": map[string]interface{}{
+							"WORKER_SECRET": "train-worker-secret",
+						},
+					},
+				},
+			},
+		},
+	}
+	fa.trainAttempts = map[string]interface{}{}
+	setV2Actor(h, fa)
+
+	mux := http.NewServeMux()
+	if err := h.RegisterHTTP(mux); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(head.EnvDashboardRedactRuntimeEnv, "1")
+
+	// Browser request -> both job_details.runtime_env and worker_runtime_env redacted.
+	browserReq := httptest.NewRequest(http.MethodGet, "/api/train/v2/runs/v1", nil)
+	browserReq.Header.Set("User-Agent", "Mozilla/5.0")
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, browserReq)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("browser status = %d, want 200", rr.Code)
+	}
+	body := rr.Body.String()
+	if strings.Contains(body, "train-job-secret") || strings.Contains(body, "train-worker-secret") {
+		t.Fatalf("browser response leaked secret: %s", body)
+	}
+	if strings.Count(body, head.RedactedPlaceholder) != 2 {
+		t.Fatalf("expected 2 redacted placeholders, got body: %s", body)
+	}
+
+	// Non-browser request -> plaintext preserved.
+	cliReq := httptest.NewRequest(http.MethodGet, "/api/train/v2/runs/v1", nil)
+	cliReq.Header.Set("User-Agent", "python-requests")
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, cliReq)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("cli status = %d, want 200", rr.Code)
+	}
+	cliBody := rr.Body.String()
+	if !strings.Contains(cliBody, "train-job-secret") || !strings.Contains(cliBody, "train-worker-secret") {
+		t.Fatalf("cli response should preserve plaintext: %s", cliBody)
+	}
 }

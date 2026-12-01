@@ -701,7 +701,7 @@ func (p *CondaPlugin) createInternal(ctx context.Context, uri string, runtimeEnv
 		return createResult{size: 0, err: fmt.Errorf("failed to get conda dict with Ray inserted: %w", err)}
 	}
 
-	log.Log.Info(fmt.Sprintf("Setting up conda environment with %v", runtimeEnv))
+	log.Log.Info(fmt.Sprintf("Setting up conda environment with %v", RedactRuntimeEnv(runtimeEnv)))
 
 	// Use a file lock for concurrency safety.
 	var fileLock sync.Mutex

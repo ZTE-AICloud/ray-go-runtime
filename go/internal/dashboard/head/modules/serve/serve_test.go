@@ -754,3 +754,53 @@ var errScaleDeleted = fmt.Errorf("Deployment is deleted")
 var errScaleExternal = fmt.Errorf("Current value: external_scaler_enabled=false")
 var errScaleNotFound = fmt.Errorf("Application 'myapp' not found")
 var errScaleInternal = fmt.Errorf("boom")
+
+func TestGetApplicationsRedactsRuntimeEnvForBrowser(t *testing.T) {
+	h := newServeHead()
+	fc := newFakeController()
+	fc.details = map[string]interface{}{
+		"applications": map[string]interface{}{
+			"app1": map[string]interface{}{
+				"deployed_app_config": map[string]interface{}{
+					"runtime_env": map[string]interface{}{
+						"env_vars": map[string]interface{}{"SERVE_KEY": "serve-secret-val"},
+					},
+				},
+			},
+		},
+	}
+	setController(h, fc)
+
+	mux := http.NewServeMux()
+	if err := h.RegisterHTTP(mux); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(head.EnvDashboardRedactRuntimeEnv, "1")
+
+	// Browser request -> redacted.
+	browserReq := httptest.NewRequest(http.MethodGet, "/api/serve/applications/", nil)
+	browserReq.Header.Set("User-Agent", "Mozilla/5.0")
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, browserReq)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("browser status = %d, want 200", rr.Code)
+	}
+	if strings.Contains(rr.Body.String(), "serve-secret-val") {
+		t.Fatalf("browser response leaked secret: %s", rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), head.RedactedPlaceholder) {
+		t.Fatalf("browser response missing placeholder: %s", rr.Body.String())
+	}
+
+	// Non-browser request -> plaintext preserved.
+	cliReq := httptest.NewRequest(http.MethodGet, "/api/serve/applications/", nil)
+	cliReq.Header.Set("User-Agent", "curl/8.0")
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, cliReq)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("cli status = %d, want 200", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), "serve-secret-val") {
+		t.Fatalf("cli response should preserve plaintext: %s", rr.Body.String())
+	}
+}

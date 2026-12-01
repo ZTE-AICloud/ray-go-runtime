@@ -313,3 +313,242 @@ func TestWithTokenAuthErrorResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestExpectedTokenAllFourSources(t *testing.T) {
+	t.Run("k8s service account fallback", func(t *testing.T) {
+		clearTokenEnv(t)
+		t.Setenv(envEnableK8sTokenAuth, "1")
+		saPath := filepath.Join(t.TempDir(), "sa-token")
+		if err := os.WriteFile(saPath, []byte("sa-server-token\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldPath := RayServiceAccountTokenPath
+		RayServiceAccountTokenPath = saPath
+		t.Cleanup(func() { RayServiceAccountTokenPath = oldPath })
+
+		if got := expectedToken(); got != "sa-server-token" {
+			t.Fatalf("expectedToken() = %q, want sa-server-token", got)
+		}
+		if !ValidateRequestToken("Bearer sa-server-token") {
+			t.Fatal("expected k8s service-account token to validate")
+		}
+	})
+
+	t.Run("default home path fallback", func(t *testing.T) {
+		clearTokenEnv(t)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		writeDefaultToken(t, home, "home-server-token\n")
+
+		if got := expectedToken(); got != "home-server-token" {
+			t.Fatalf("expectedToken() = %q, want home-server-token", got)
+		}
+		if !ValidateRequestToken("Bearer home-server-token") {
+			t.Fatal("expected default ~/.ray/auth_token to validate")
+		}
+	})
+
+	t.Run("precedence matches RequestToken", func(t *testing.T) {
+		clearTokenEnv(t)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		writeDefaultToken(t, home, "default-tok\n")
+
+		if got := expectedToken(); got != "default-tok" {
+			t.Fatalf("step 4: expectedToken() = %q, want default-tok", got)
+		}
+
+		saPath := filepath.Join(t.TempDir(), "sa-token")
+		if err := os.WriteFile(saPath, []byte("sa-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldPath := RayServiceAccountTokenPath
+		RayServiceAccountTokenPath = saPath
+		t.Cleanup(func() { RayServiceAccountTokenPath = oldPath })
+		t.Setenv(envEnableK8sTokenAuth, "true")
+
+		if got := expectedToken(); got != "sa-tok" {
+			t.Fatalf("step 3: expectedToken() = %q, want sa-tok", got)
+		}
+
+		pathFile := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(pathFile, []byte("path-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(envAuthTokenPath, pathFile)
+		if got := expectedToken(); got != "path-tok" {
+			t.Fatalf("step 2: expectedToken() = %q, want path-tok", got)
+		}
+
+		t.Setenv(envAuthToken, "env-tok\n")
+		if got := expectedToken(); got != "env-tok" {
+			t.Fatalf("step 1: expectedToken() = %q, want env-tok", got)
+		}
+	})
+
+	t.Run("whitespace env and missing path are hard stops", func(t *testing.T) {
+		clearTokenEnv(t)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		writeDefaultToken(t, home, "default-tok\n")
+
+		t.Setenv(envAuthToken, "   \n")
+		if got := expectedToken(); got != "" {
+			t.Fatalf("whitespace RAY_AUTH_TOKEN: expectedToken() = %q, want empty", got)
+		}
+
+		t.Setenv(envAuthToken, "")
+		t.Setenv(envAuthTokenPath, filepath.Join(t.TempDir(), "does-not-exist"))
+		if got := expectedToken(); got != "" {
+			t.Fatalf("missing RAY_AUTH_TOKEN_PATH: expectedToken() = %q, want empty", got)
+		}
+	})
+}
+
+func TestWithTokenAuthDisabledRejectsUnexpectedHeaders(t *testing.T) {
+	t.Setenv("RAY_AUTH_MODE", "disabled")
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := WithTokenAuth([]string{"/public"}, []string{"/static/"}, next)
+
+	cases := []struct {
+		name     string
+		path     string
+		mutate   func(*http.Request)
+		wantCode int
+	}{
+		{
+			name:     "authorization bearer rejected",
+			path:     "/api/jobs/",
+			mutate:   func(r *http.Request) { r.Header.Set(AuthorizationHeaderName, BearerPrefix+"tok") },
+			wantCode: http.StatusUnauthorized,
+		},
+		{
+			name:     "authorization non-bearer rejected",
+			path:     "/public",
+			mutate:   func(r *http.Request) { r.Header.Set(AuthorizationHeaderName, "Basic abc") },
+			wantCode: http.StatusUnauthorized,
+		},
+		{
+			name:     "x-ray-authorization rejected",
+			path:     "/api/jobs/",
+			mutate:   func(r *http.Request) { r.Header.Set(RayAuthorizationHeader, BearerPrefix+"tok") },
+			wantCode: http.StatusUnauthorized,
+		},
+		{
+			name:     "stale cookie allowed when auth disabled",
+			path:     "/api/jobs/",
+			mutate:   func(r *http.Request) { r.AddCookie(&http.Cookie{Name: AuthenticationTokenCookie, Value: "old"}) },
+			wantCode: http.StatusOK,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, c.path, nil)
+			c.mutate(req)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != c.wantCode {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, c.wantCode, rec.Body.String())
+			}
+			if c.wantCode == http.StatusUnauthorized && rec.Body.String() != TokenAuthErrorMessage {
+				t.Fatalf("body = %q, want TokenAuthErrorMessage", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestMetricsAuthMiddleware(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("metrics"))
+	})
+	h := MetricsAuthMiddleware(next)
+
+	t.Run("disabled passes without headers", func(t *testing.T) {
+		t.Setenv("RAY_AUTH_MODE", "")
+		t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("disabled rejects unexpected auth headers", func(t *testing.T) {
+		t.Setenv("RAY_AUTH_MODE", "disabled")
+		t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+		for _, hdr := range []string{AuthorizationHeaderName, RayAuthorizationHeader} {
+			req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+			req.Header.Set(hdr, BearerPrefix+"tok")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("header %s: status = %d, want 401", hdr, rec.Code)
+			}
+		}
+	})
+
+	t.Run("enabled enforces token and WWW-Authenticate", func(t *testing.T) {
+		t.Setenv("RAY_AUTH_MODE", "token")
+		t.Setenv("RAY_AUTH_TOKEN", "metrics-secret")
+		t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+
+		// Missing token -> 401 with WWW-Authenticate: Bearer.
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("missing token = %d, want 401", rec.Code)
+		}
+		if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+			t.Fatalf("WWW-Authenticate = %q, want Bearer", got)
+		}
+
+		// Invalid token -> 403.
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.Header.Set(AuthorizationHeaderName, BearerPrefix+"wrong")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("invalid token = %d, want 403", rec.Code)
+		}
+
+		// Valid Bearer header -> 200.
+		req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.Header.Set(AuthorizationHeaderName, BearerPrefix+"metrics-secret")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid Bearer = %d, want 200", rec.Code)
+		}
+
+		// Valid X-Ray-Authorization header -> 200.
+		req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.Header.Set(RayAuthorizationHeader, BearerPrefix+"metrics-secret")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid X-Ray-Authorization = %d, want 200", rec.Code)
+		}
+
+		// Valid cookie -> 200.
+		req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.AddCookie(&http.Cookie{Name: AuthenticationTokenCookie, Value: "metrics-secret"})
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid cookie = %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("RAY_AUTH_SKIP_METRICS allows unauthenticated scrape", func(t *testing.T) {
+		t.Setenv("RAY_AUTH_MODE", "token")
+		t.Setenv("RAY_AUTH_TOKEN", "metrics-secret")
+		t.Setenv("RAY_AUTH_SKIP_METRICS", "1")
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("skip metrics = %d, want 200", rec.Code)
+		}
+	})
+}

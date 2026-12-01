@@ -18,12 +18,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/ray-project/ray/go/internal/autoscaler"
 	"github.com/ray-project/ray/go/internal/autoscaler/v2/instance_manager"
 	"github.com/ray-project/ray/go/internal/common/usage"
@@ -1441,4 +1443,49 @@ func TestAutoscalerEventLogger_SuppressesClusterShapeWhenDisabled(t *testing.T) 
 	assert.Contains(t, rwText, "Adding 2 node(s) of type worker-type.")
 	assert.Contains(t, rwText, "Removing 1 nodes of type worker-type (idle).")
 	assert.Contains(t, rwText, "Resized to 4 CPUs.")
+}
+
+func TestAutoscalerMonitorMetricsAuth(t *testing.T) {
+	am := &AutoscalerMonitor{}
+	srv, err := am.createHTTPServer(0, prometheus.NewRegistry(), "127.0.0.1")
+	assert.NoError(t, err)
+	assert.NotNil(t, srv)
+
+	t.Setenv("RAY_AUTH_MODE", "token")
+	t.Setenv("RAY_AUTH_TOKEN", "autoscaler-secret")
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+
+	// Missing token -> 401.
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	// Invalid token -> 403.
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// Valid token -> 200.
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer autoscaler-secret")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Skipped via RAY_AUTH_SKIP_METRICS=1 -> 200 without token.
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "1")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Auth disabled with unexpected Authorization header -> 401.
+	t.Setenv("RAY_AUTH_MODE", "disabled")
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer autoscaler-secret")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 }

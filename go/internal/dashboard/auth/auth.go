@@ -35,6 +35,16 @@ const (
 	RayAuthorizationHeader    = "x-ray-authorization"
 	AuthenticationTokenCookie = "ray-authentication-token"
 	BearerPrefix              = "Bearer "
+
+	// TokenAuthFixMessage and TokenAuthErrorMessage match
+	// python/ray/_private/authentication/authentication_constants.py.
+	TokenAuthFixMessage = "To connect to a cluster with token authentication, run `ray get-auth-token` " +
+		"on the head node and copy the token to ~/.ray/auth_token on this machine, " +
+		"or to a file that RAY_AUTH_TOKEN_PATH points to. If the cluster was started " +
+		"with RAY_AUTH_MODE=disabled, set RAY_AUTH_MODE=disabled here too. See " +
+		"https://docs.ray.io/en/latest/ray-security/token-auth.html for more information."
+	TokenAuthErrorMessage = "Token authentication is enabled on this client, but it has no token or the " +
+		"cluster has token authentication disabled. " + TokenAuthFixMessage
 )
 
 // TokenAuthEnabled reports whether token authentication is enabled via the
@@ -67,15 +77,24 @@ func AuthenticationModeName() string {
 	return strings.ToLower(strings.TrimSpace(os.Getenv("RAY_AUTH_MODE")))
 }
 
-// Environment variables read by RequestToken, matching the C++
-// AuthenticationTokenLoader sources (authentication_token_loader.cc). The
+// Environment variables read by RequestToken and expectedToken, matching the
+// C++ AuthenticationTokenLoader sources (authentication_token_loader.cc). The
 // first two names are the same ones go/pkg/gcs reads; the k8s flag mirrors
-// ENABLE_K8S_TOKEN_AUTH (src/ray/common/ray_config_def.h).
+// ENABLE_K8S_TOKEN_AUTH (src/ray/common/ray_config_def.h); envAuthSkipMetrics
+// mirrors RAY_AUTH_SKIP_METRICS in authentication_utils.py.
 const (
 	envAuthToken          = "RAY_AUTH_TOKEN"
 	envAuthTokenPath      = "RAY_AUTH_TOKEN_PATH"
 	envEnableK8sTokenAuth = "RAY_ENABLE_K8S_TOKEN_AUTH"
+	envAuthSkipMetrics    = "RAY_AUTH_SKIP_METRICS"
 )
+
+// MetricsAuthSkipped reports whether RAY_AUTH_SKIP_METRICS opens Ray's metrics
+// endpoints while token auth protects everything else, aligned with
+// authentication_utils.is_metrics_auth_skipped.
+func MetricsAuthSkipped() bool {
+	return isEnvTrue(envAuthSkipMetrics)
+}
 
 // RayServiceAccountTokenPath is the in-pod Ray service-account token file read
 // as the third token source. It mirrors gcs.RayServiceAccountTokenPath and is
@@ -188,27 +207,34 @@ func ValidateRequestToken(header string) bool {
 	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 
-// expectedToken returns the expected bearer token for token mode. Precedence
-// 1 is the RAY_AUTH_TOKEN env var; precedence 2 is the RAY_AUTH_TOKEN_PATH
-// file (first non-empty line, trimmed). This mirrors the C++
-// AuthenticationTokenLoader.
+// expectedToken returns the expected bearer token for token mode, resolving all
+// four C++ AuthenticationTokenLoader sources in precedence order:
+//  1. RAY_AUTH_TOKEN, whitespace-trimmed (whitespace-only is a hard stop).
+//  2. RAY_AUTH_TOKEN_PATH, first non-empty line via gcs.ReadTokenFile (unreadable
+//     or empty is a hard stop).
+//  3. The Ray service-account token when RAY_ENABLE_K8S_TOKEN_AUTH is truthy.
+//  4. The default ~/.ray/auth_token fallback.
 //
-// The env value is trimmed here as well as in RequestToken, because the C++
-// loader trims it: an environment value carrying a trailing newline must
-// compare equal to the one RequestToken sends, or every request the head or
-// agent makes to itself under token mode would be rejected.
-//
-// The file is re-read on every call so a rotated token takes effect without a
-// restart; there is nothing to cache, because the file itself is the state.
+// Files are re-read on every call so a rotated token takes effect without a
+// restart; nothing is cached.
 func expectedToken() string {
 	if raw, set := os.LookupEnv(envAuthToken); set && raw != "" {
 		return strings.TrimSpace(raw)
 	}
-	path := os.Getenv(envAuthTokenPath)
-	if path == "" {
-		return ""
+	if path := os.Getenv(envAuthTokenPath); path != "" {
+		return readTokenFileOrEmpty(path)
 	}
-	return readTokenFileOrEmpty(path)
+	if isEnvTrue(envEnableK8sTokenAuth) {
+		if token := readTokenFileOrEmpty(RayServiceAccountTokenPath); token != "" {
+			return token
+		}
+	}
+	if path := defaultTokenPath(); path != "" {
+		if token := readTokenFileOrEmpty(path); token != "" {
+			return token
+		}
+	}
+	return ""
 }
 
 // readTokenFileOrEmpty returns the first NON-empty trimmed line of path, or ""
@@ -224,16 +250,59 @@ func readTokenFileOrEmpty(path string) string {
 	return token
 }
 
-// WithTokenAuth is the token authentication middleware. It passes every
-// request through unchanged when token auth is not enabled. When enabled, it
-// skips the whitelisted public paths/prefixes and requires a valid bearer
-// token for everything else, aligned with
+// carriesAuthHeader reports whether a request carries a non-empty Authorization
+// header (of any scheme) or X-Ray-Authorization header, aligned with
+// http_token_authentication._carries_auth_header. The token cookie does not
+// count because a browser may retain it from an earlier token-mode cluster at
+// the same address.
+func carriesAuthHeader(r *http.Request) bool {
+	for _, v := range r.Header.Values(AuthorizationHeaderName) {
+		if v != "" {
+			return true
+		}
+	}
+	for _, v := range r.Header.Values(RayAuthorizationHeader) {
+		if v != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// extractRequestAuthHeader resolves the bearer token header from the request in
+// priority order: Authorization header, X-Ray-Authorization header, then the
+// ray-authentication-token cookie formatted as a Bearer token.
+func extractRequestAuthHeader(r *http.Request) string {
+	authHeader := r.Header.Get(AuthorizationHeaderName)
+	if authHeader == "" {
+		authHeader = r.Header.Get(RayAuthorizationHeader)
+	}
+	if authHeader == "" {
+		if cookie, err := r.Cookie(AuthenticationTokenCookie); err == nil && cookie.Value != "" {
+			authHeader = BearerPrefix + cookie.Value
+		}
+	}
+	return authHeader
+}
+
+// WithTokenAuth is the token authentication middleware. When token auth is
+// disabled it passes requests through unless they carry an unexpected
+// Authorization or X-Ray-Authorization header, which is rejected with 401 so
+// token-mode clients detect the mismatch. When enabled, it skips the
+// whitelisted public paths/prefixes and requires a valid bearer token for
+// everything else, aligned with
 // http_token_authentication.get_token_auth_middleware. The token may come
 // from the standard Authorization header, the X-Ray-Authorization header, or
 // the authentication cookie.
 func WithTokenAuth(publicExact, publicPrefixes []string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !TokenAuthEnabled() {
+			if carriesAuthHeader(r) {
+				log.Log.V(1).Info("Rejecting request with auth header because auth is disabled",
+					"method", r.Method, "path", r.URL.Path)
+				writePlainText(w, http.StatusUnauthorized, TokenAuthErrorMessage)
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -250,16 +319,43 @@ func WithTokenAuth(publicExact, publicPrefixes []string, next http.Handler) http
 				return
 			}
 		}
-		authHeader := r.Header.Get(AuthorizationHeaderName)
+		authHeader := extractRequestAuthHeader(r)
 		if authHeader == "" {
-			authHeader = r.Header.Get(RayAuthorizationHeader)
+			writePlainText(w, http.StatusUnauthorized, "Unauthorized: Missing authentication token")
+			return
 		}
-		if authHeader == "" {
-			if cookie, err := r.Cookie(AuthenticationTokenCookie); err == nil {
-				authHeader = BearerPrefix + cookie.Value
+		if !ValidateRequestToken(authHeader) {
+			writePlainText(w, http.StatusForbidden, "Forbidden: Invalid authentication token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// MetricsAuthMiddleware wraps a metrics HTTP handler so it requires a valid
+// token when token authentication is enabled, unless RAY_AUTH_SKIP_METRICS is
+// truthy, aligned with http_token_authentication.get_token_auth_wsgi_app. When
+// token authentication is disabled, requests carrying an unexpected
+// Authorization or X-Ray-Authorization header are rejected with 401.
+func MetricsAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !TokenAuthEnabled() {
+			if carriesAuthHeader(r) {
+				log.Log.V(1).Info("Rejecting metrics request with auth header because auth is disabled",
+					"method", r.Method, "path", r.URL.Path)
+				writePlainText(w, http.StatusUnauthorized, TokenAuthErrorMessage)
+				return
 			}
+			next.ServeHTTP(w, r)
+			return
 		}
+		if MetricsAuthSkipped() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		authHeader := extractRequestAuthHeader(r)
 		if authHeader == "" {
+			w.Header().Set("WWW-Authenticate", "Bearer")
 			writePlainText(w, http.StatusUnauthorized, "Unauthorized: Missing authentication token")
 			return
 		}

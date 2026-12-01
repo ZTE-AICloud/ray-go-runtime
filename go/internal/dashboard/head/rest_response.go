@@ -15,6 +15,7 @@
 package head
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -58,11 +59,15 @@ func writeRESTResponse(w http.ResponseWriter, status int, msg string, data map[s
 		"msg":    msg,
 		"data":   data,
 	}
-	encoded, err := json.MarshalIndent(body, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(body); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	encoded := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(encoded)
@@ -159,11 +164,14 @@ func writeJSON(w http.ResponseWriter, data interface{}) {
 // job/serve/data/train/flow modules whose handlers do not use the
 // RESTResponse wrapper.
 func WriteRawJSON(w http.ResponseWriter, status int, data interface{}) {
-	encoded, err := json.Marshal(data)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(data); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	encoded := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(encoded)

@@ -25,6 +25,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//go/internal/common",
+        "//go/internal/dashboard/auth",
         "//go/internal/runtime_env",
         "//go/pkg/gcs",
         "//go/pkg/log",

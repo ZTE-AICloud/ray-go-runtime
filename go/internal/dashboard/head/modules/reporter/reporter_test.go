@@ -318,6 +318,7 @@ func TestPrometheusSD(t *testing.T) {
 }
 
 func TestTaskTracebackMissingParams(t *testing.T) {
+	t.Setenv("RAY_DASHBOARD_ENABLE_PROFILING", "1")
 	r, _, stop := newReportHead(t, newMockGCS())
 	defer stop()
 	rr := serve(t, r, "/task/traceback?node_id=01")
@@ -327,6 +328,7 @@ func TestTaskTracebackMissingParams(t *testing.T) {
 }
 
 func TestTaskCPUProfileDurationTooLong(t *testing.T) {
+	t.Setenv("RAY_DASHBOARD_ENABLE_PROFILING", "1")
 	mock := newMockGCS()
 	r, _, stop := newReportHead(t, mock)
 	defer stop()
@@ -337,11 +339,151 @@ func TestTaskCPUProfileDurationTooLong(t *testing.T) {
 }
 
 func TestWorkerTracebackRequiresIPOrNode(t *testing.T) {
+	t.Setenv("RAY_DASHBOARD_ENABLE_PROFILING", "1")
 	r, _, stop := newReportHead(t, newMockGCS())
 	defer stop()
 	rr := serve(t, r, "/worker/traceback?pid=123")
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("missing ip/node_id should be 400, got %d", rr.Code)
+	}
+}
+
+func TestProfilingDisabledByDefaultReturns403(t *testing.T) {
+	r, _, stop := newReportHead(t, newMockGCS())
+	defer stop()
+
+	endpoints := []string{
+		"/task/traceback?task_id=aa&attempt_number=0&node_id=01",
+		"/task/cpu_profile?task_id=aa&attempt_number=0&node_id=01",
+		"/worker/traceback?pid=123&ip=1.2.3.4",
+		"/worker/cpu_profile?pid=123&ip=1.2.3.4",
+		"/worker/gpu_profile?pid=123&ip=1.2.3.4",
+		"/memory_profile?pid=123&ip=1.2.3.4",
+	}
+
+	for _, envVal := range []string{"", "0", "false"} {
+		t.Run("env="+envVal, func(t *testing.T) {
+			t.Setenv("RAY_DASHBOARD_ENABLE_PROFILING", envVal)
+			for _, ep := range endpoints {
+				rr := serve(t, r, ep)
+				if rr.Code != http.StatusForbidden {
+					t.Errorf("GET %s with env=%q: status = %d, want 403", ep, envVal, rr.Code)
+				}
+				if rr.Body.String() != profilingDisabledMessage {
+					t.Errorf("GET %s body = %q, want profilingDisabledMessage", ep, rr.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestProfilingEnabledEndpoint(t *testing.T) {
+	r, _, stop := newReportHead(t, newMockGCS())
+	defer stop()
+
+	t.Run("defaults when unset", func(t *testing.T) {
+		t.Setenv("RAY_DASHBOARD_ENABLE_PROFILING", "")
+		t.Setenv("RAY_DASHBOARD_PROFILING_MAX_DURATION_S", "")
+		t.Setenv("RAY_DASHBOARD_PROFILING_CPU_DURATION_DEFAULT", "")
+		t.Setenv("RAY_DASHBOARD_PROFILING_MEMORY_DURATION_DEFAULT", "")
+		t.Setenv("RAY_DASHBOARD_PROFILING_CPU_FORMAT_DEFAULT", "")
+		t.Setenv("RAY_DASHBOARD_PROFILING_MEMORY_FORMAT_DEFAULT", "")
+
+		rr := serve(t, r, "/api/profiling_enabled")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		var body struct {
+			Result bool `json:"result"`
+			Data   struct {
+				ProfilingEnabled  bool `json:"profilingEnabled"`
+				ProfilingDefaults struct {
+					Native                bool   `json:"native"`
+					Subprocesses          bool   `json:"subprocesses"`
+					Idle                  bool   `json:"idle"`
+					Leaks                 bool   `json:"leaks"`
+					TracePythonAllocators bool   `json:"tracePythonAllocators"`
+					CPUDuration           int    `json:"cpuDuration"`
+					MemoryDuration        int    `json:"memoryDuration"`
+					MaxDuration           int    `json:"maxDuration"`
+					CPUFormat             string `json:"cpuFormat"`
+					MemoryFormat          string `json:"memoryFormat"`
+				} `json:"profilingDefaults"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if !body.Result {
+			t.Fatalf("result = false, want true")
+		}
+		if body.Data.ProfilingEnabled {
+			t.Fatalf("profilingEnabled = true, want false by default")
+		}
+		d := body.Data.ProfilingDefaults
+		if d.CPUDuration != 5 || d.MemoryDuration != 10 || d.MaxDuration != 60 {
+			t.Fatalf("durations = %+v, want cpu=5 mem=10 max=60", d)
+		}
+		if d.CPUFormat != "flamegraph" || d.MemoryFormat != "flamegraph" {
+			t.Fatalf("formats = %+v, want flamegraph", d)
+		}
+	})
+
+	t.Run("honors env overrides and clamping", func(t *testing.T) {
+		t.Setenv("RAY_DASHBOARD_ENABLE_PROFILING", "1")
+		t.Setenv("RAY_DASHBOARD_PROFILING_MAX_DURATION_S", "30")
+		t.Setenv("RAY_DASHBOARD_PROFILING_CPU_DURATION_DEFAULT", "45")
+		t.Setenv("RAY_DASHBOARD_PROFILING_MEMORY_DURATION_DEFAULT", "15")
+		t.Setenv("RAY_DASHBOARD_PROFILING_CPU_FORMAT_DEFAULT", "speedscope")
+		t.Setenv("RAY_DASHBOARD_PROFILING_MEMORY_FORMAT_DEFAULT", "table")
+		t.Setenv("RAY_DASHBOARD_PROFILING_NATIVE_DEFAULT", "1")
+
+		rr := serve(t, r, "/api/profiling_enabled")
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		var body struct {
+			Data struct {
+				ProfilingEnabled  bool `json:"profilingEnabled"`
+				ProfilingDefaults struct {
+					Native         bool   `json:"native"`
+					CPUDuration    int    `json:"cpuDuration"`
+					MemoryDuration int    `json:"memoryDuration"`
+					MaxDuration    int    `json:"maxDuration"`
+					CPUFormat      string `json:"cpuFormat"`
+					MemoryFormat   string `json:"memoryFormat"`
+				} `json:"profilingDefaults"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if !body.Data.ProfilingEnabled {
+			t.Fatalf("profilingEnabled = false, want true")
+		}
+		d := body.Data.ProfilingDefaults
+		if !d.Native || d.MaxDuration != 30 || d.CPUDuration != 30 || d.MemoryDuration != 15 {
+			t.Fatalf("unexpected defaults: %+v", d)
+		}
+		if d.CPUFormat != "speedscope" || d.MemoryFormat != "table" {
+			t.Fatalf("unexpected formats: %+v", d)
+		}
+	})
+}
+
+func TestMemoryProfileDurationValidation(t *testing.T) {
+	t.Setenv("RAY_DASHBOARD_ENABLE_PROFILING", "1")
+	t.Setenv("RAY_DASHBOARD_PROFILING_MAX_DURATION_S", "60")
+	r, _, stop := newReportHead(t, newMockGCS())
+	defer stop()
+
+	for _, dur := range []string{"-1", "0", "61", "abc"} {
+		t.Run("duration="+dur, func(t *testing.T) {
+			rr := serve(t, r, "/memory_profile?pid=123&ip=1.2.3.4&duration="+dur)
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("duration=%s: status = %d, want 400", dur, rr.Code)
+			}
+		})
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/ray-project/ray/go/internal/dashboard/head"
@@ -579,5 +580,144 @@ func TestDataSourceFailureReturns500(t *testing.T) {
 	}
 	if v, ok := body.Data["result"]; !ok || v != nil {
 		t.Fatalf("data.result = %v (present=%v), want null", v, ok)
+	}
+}
+
+func TestDelayRouteGatedByModuleTestEnv(t *testing.T) {
+	t.Run("disabled by default returns 404", func(t *testing.T) {
+		t.Setenv("RAY_DASHBOARD_MODULE_TEST", "")
+		s := New(&head.HeadConfig{}, nil)
+		mux := http.NewServeMux()
+		if err := s.RegisterHTTP(mux); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v0/delay/0", nil))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404 when RAY_DASHBOARD_MODULE_TEST is unset", rr.Code)
+		}
+	})
+
+	t.Run("enabled returns 200", func(t *testing.T) {
+		t.Setenv("RAY_DASHBOARD_MODULE_TEST", "1")
+		s := New(&head.HeadConfig{}, nil)
+		mux := http.NewServeMux()
+		if err := s.RegisterHTTP(mux); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v0/delay/0", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 when RAY_DASHBOARD_MODULE_TEST=1", rr.Code)
+		}
+	})
+}
+
+func TestRuntimeEnvRedactionEndpoint(t *testing.T) {
+	s := New(&head.HeadConfig{}, nil)
+	mux := http.NewServeMux()
+	if err := s.RegisterHTTP(mux); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("enabled by default", func(t *testing.T) {
+		t.Setenv(head.EnvDashboardRedactRuntimeEnv, "1")
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v0/runtime_env_redaction", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		var body struct {
+			Result bool `json:"result"`
+			Data   struct {
+				RedactionEnabled bool `json:"redactionEnabled"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if !body.Result || !body.Data.RedactionEnabled {
+			t.Fatalf("unexpected response: %+v", body)
+		}
+	})
+
+	t.Run("disabled via env", func(t *testing.T) {
+		t.Setenv(head.EnvDashboardRedactRuntimeEnv, "0")
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v0/runtime_env_redaction", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rr.Code)
+		}
+		var body struct {
+			Data struct {
+				RedactionEnabled bool `json:"redactionEnabled"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Data.RedactionEnabled {
+			t.Fatal("expected redactionEnabled=false when env is 0")
+		}
+	})
+}
+
+func TestStateListRedactsRuntimeEnvForBrowser(t *testing.T) {
+	s := New(&head.HeadConfig{}, nil)
+	s.api.ListJobsFn = func(ctx context.Context) ([]map[string]interface{}, error) {
+		return []map[string]interface{}{
+			{
+				"job_id":     "06",
+				"type":       "DRIVER",
+				"status":     "RUNNING",
+				"entrypoint": "python main.py",
+				"runtime_env": map[string]interface{}{
+					"env_vars": map[string]interface{}{
+						"API_KEY": "super-secret-value",
+					},
+				},
+			},
+		}, nil
+	}
+	mux := http.NewServeMux()
+	if err := s.RegisterHTTP(mux); err != nil {
+		t.Fatal(err)
+	}
+
+	// Browser request -> redacted.
+	t.Setenv(head.EnvDashboardRedactRuntimeEnv, "1")
+	browserReq := httptest.NewRequest(http.MethodGet, "/api/v0/jobs?detail=true", nil)
+	browserReq.Header.Set("User-Agent", "Mozilla/5.0")
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, browserReq)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("browser status = %d, want 200", rr.Code)
+	}
+	body := rr.Body.String()
+	if strings.Contains(body, "super-secret-value") {
+		t.Fatalf("browser response leaked secret: %s", body)
+	}
+	if !strings.Contains(body, head.RedactedPlaceholder) {
+		t.Fatalf("browser response missing placeholder: %s", body)
+	}
+
+	// Non-browser request -> plaintext preserved.
+	cliReq := httptest.NewRequest(http.MethodGet, "/api/v0/jobs?detail=true", nil)
+	cliReq.Header.Set("User-Agent", "python-requests/2.31.0")
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, cliReq)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("cli status = %d, want 200", rr.Code)
+	}
+	if !strings.Contains(rr.Body.String(), "super-secret-value") {
+		t.Fatalf("cli response should preserve plaintext: %s", rr.Body.String())
+	}
+
+	// Flag off -> browser gets plaintext.
+	t.Setenv(head.EnvDashboardRedactRuntimeEnv, "0")
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, browserReq)
+	if !strings.Contains(rr.Body.String(), "super-secret-value") {
+		t.Fatalf("flag=0 browser response should preserve plaintext: %s", rr.Body.String())
 	}
 }

@@ -20,7 +20,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/ray-project/ray/go/internal/dashboard/auth"
 	"github.com/ray-project/ray/go/internal/dashboard/head"
@@ -29,6 +32,134 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
+
+const (
+	envEnableProfiling              = "RAY_DASHBOARD_ENABLE_PROFILING"
+	envProfilingNativeDefault       = "RAY_DASHBOARD_PROFILING_NATIVE_DEFAULT"
+	envProfilingSubprocessesDefault = "RAY_DASHBOARD_PROFILING_SUBPROCESSES_DEFAULT"
+	envProfilingIdleDefault         = "RAY_DASHBOARD_PROFILING_IDLE_DEFAULT"
+	envProfilingLeaksDefault        = "RAY_DASHBOARD_PROFILING_LEAKS_DEFAULT"
+	envProfilingTraceAllocDefault   = "RAY_DASHBOARD_PROFILING_TRACE_PYTHON_ALLOCATORS_DEFAULT"
+	envProfilingCPUDurationDefault  = "RAY_DASHBOARD_PROFILING_CPU_DURATION_DEFAULT"
+	envProfilingMemDurationDefault  = "RAY_DASHBOARD_PROFILING_MEMORY_DURATION_DEFAULT"
+	envProfilingMaxDurationS        = "RAY_DASHBOARD_PROFILING_MAX_DURATION_S"
+	envProfilingCPUFormatDefault    = "RAY_DASHBOARD_PROFILING_CPU_FORMAT_DEFAULT"
+	envProfilingMemoryFormatDefault = "RAY_DASHBOARD_PROFILING_MEMORY_FORMAT_DEFAULT"
+	minProfilingDurationS           = 1
+	profilingDisabledMessage        = "Profiling is disabled by default for security reasons. " +
+		"To enable profiling, set the environment variable " +
+		"RAY_DASHBOARD_ENABLE_PROFILING=1 on the Ray head node. " +
+		"See https://docs.ray.io/en/latest/ray-observability/" +
+		"user-guides/profiling.html for details."
+)
+
+var (
+	validCPUProfilingFormats    = []string{"flamegraph", "raw", "speedscope"}
+	validMemoryProfilingFormats = []string{"flamegraph", "table"}
+)
+
+func profilingEnvBool(key string, defaultVal bool) bool {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return defaultVal
+	}
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v == "true" || v == "1"
+}
+
+func profilingEnvInt(key string, defaultVal int) int {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return defaultVal
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return defaultVal
+	}
+	return n
+}
+
+func profilingEnabled() bool {
+	return profilingEnvBool(envEnableProfiling, false)
+}
+
+func maxProfilingDurationS() int {
+	configured := profilingEnvInt(envProfilingMaxDurationS, maxCPUDurationS)
+	if configured < minProfilingDurationS {
+		return minProfilingDurationS
+	}
+	return configured
+}
+
+func clampProfilingDuration(seconds, maxDur int) int {
+	if seconds < minProfilingDurationS {
+		return minProfilingDurationS
+	}
+	if seconds > maxDur {
+		return maxDur
+	}
+	return seconds
+}
+
+func validatedProfilingFormat(envKey string, valid []string, fallback string) string {
+	val, ok := os.LookupEnv(envKey)
+	if !ok {
+		return fallback
+	}
+	for _, candidate := range valid {
+		if val == candidate {
+			return val
+		}
+	}
+	return fallback
+}
+
+func writeProfilingDisabled(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(profilingDisabledMessage)))
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte(profilingDisabledMessage))
+}
+
+func parseProfilingDuration(q url.Values, defaultDur int) (int, error) {
+	maxDur := maxProfilingDurationS()
+	raw := q.Get("duration")
+	if raw == "" {
+		return clampProfilingDuration(defaultDur, maxDur), nil
+	}
+	durationS, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("duration query parameter must be an integer")
+	}
+	if durationS < minProfilingDurationS || durationS > maxDur {
+		return 0, fmt.Errorf("duration must be between %d and %d seconds, got: %d", minProfilingDurationS, maxDur, durationS)
+	}
+	return durationS, nil
+}
+
+// handleProfilingEnabled serves GET /api/profiling_enabled, aligned with
+// ReportHead.profiling_enabled in python/ray/dashboard/modules/reporter/reporter_head.py.
+func (r *ReportHead) handleProfilingEnabled(w http.ResponseWriter, req *http.Request) {
+	maxDur := maxProfilingDurationS()
+	cpuDur := clampProfilingDuration(profilingEnvInt(envProfilingCPUDurationDefault, defaultCPUDurationS), maxDur)
+	memDur := clampProfilingDuration(profilingEnvInt(envProfilingMemDurationDefault, defaultMemoryDurationS), maxDur)
+	head.RESTResponseCamel(w, http.StatusOK, "", map[string]interface{}{
+		"profiling_enabled": profilingEnabled(),
+		"profiling_defaults": map[string]interface{}{
+			"native":                  profilingEnvBool(envProfilingNativeDefault, false),
+			"subprocesses":            profilingEnvBool(envProfilingSubprocessesDefault, false),
+			"idle":                    profilingEnvBool(envProfilingIdleDefault, false),
+			"leaks":                   profilingEnvBool(envProfilingLeaksDefault, false),
+			"trace_python_allocators": profilingEnvBool(envProfilingTraceAllocDefault, false),
+			"cpu_duration":            cpuDur,
+			"memory_duration":         memDur,
+			"max_duration":            maxDur,
+			"cpu_format":              validatedProfilingFormat(envProfilingCPUFormatDefault, validCPUProfilingFormats, defaultCPUFormat),
+			"memory_format":           validatedProfilingFormat(envProfilingMemoryFormatDefault, validMemoryProfilingFormats, defaultMemoryFormat),
+			"pyspy_native_supported":  runtime.GOOS == "linux",
+		},
+	})
+}
 
 // agentAddrs holds the decoded agent address tuple (ip, http_port, grpc_port)
 // from the dashboard KV.
@@ -167,6 +298,10 @@ func (r *ReportHead) acquireProfiling() func() {
 
 // handleTaskTraceback serves /task/traceback.
 func (r *ReportHead) handleTaskTraceback(w http.ResponseWriter, req *http.Request) {
+	if !profilingEnabled() {
+		writeProfilingDisabled(w)
+		return
+	}
 	q := req.URL.Query()
 	taskID := q.Get("task_id")
 	attempt := q.Get("attempt_number")
@@ -241,6 +376,10 @@ func (r *ReportHead) handleTaskTraceback(w http.ResponseWriter, req *http.Reques
 
 // handleTaskCPUProfile serves /task/cpu_profile.
 func (r *ReportHead) handleTaskCPUProfile(w http.ResponseWriter, req *http.Request) {
+	if !profilingEnabled() {
+		writeProfilingDisabled(w)
+		return
+	}
 	q := req.URL.Query()
 	taskID := q.Get("task_id")
 	attempt := q.Get("attempt_number")
@@ -262,28 +401,14 @@ func (r *ReportHead) handleTaskCPUProfile(w http.ResponseWriter, req *http.Reque
 		http.Error(w, "task's attempt number is required", http.StatusBadRequest)
 		return
 	}
-	durationS := defaultCPUDurationS
-	if v := q.Get("duration"); v != "" {
-		durationS, err = strconv.Atoi(v)
-		if err != nil {
-			http.Error(w, "invalid duration", http.StatusBadRequest)
-			return
-		}
-	}
-	// The proto field is uint32: Python raises ValueError when assigning a
-	// negative duration, while Go would silently wrap it around to ~136 years
-	// and pin the worker for the whole profiling. Reject negatives explicitly.
-	if durationS < 0 {
-		http.Error(w, fmt.Sprintf("duration cannot be negative: %d.", durationS), http.StatusBadRequest)
-		return
-	}
-	if durationS > maxCPUDurationS {
-		http.Error(w, fmt.Sprintf("The max duration allowed is %d seconds: %d.", maxCPUDurationS, durationS), http.StatusBadRequest)
+	durationS, err := parseProfilingDuration(q, profilingEnvInt(envProfilingCPUDurationDefault, defaultCPUDurationS))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	format := q.Get("format")
 	if format == "" {
-		format = defaultCPUFormat
+		format = validatedProfilingFormat(envProfilingCPUFormatDefault, validCPUProfilingFormats, defaultCPUFormat)
 	}
 	native := q.Get("native") == "1"
 	release := r.acquireProfiling()
@@ -338,6 +463,10 @@ func (r *ReportHead) handleTaskCPUProfile(w http.ResponseWriter, req *http.Reque
 
 // handleWorkerTraceback serves /worker/traceback.
 func (r *ReportHead) handleWorkerTraceback(w http.ResponseWriter, req *http.Request) {
+	if !profilingEnabled() {
+		writeProfilingDisabled(w)
+		return
+	}
 	q := req.URL.Query()
 	pidStr := q.Get("pid")
 	ip := q.Get("ip")
@@ -388,6 +517,10 @@ func (r *ReportHead) handleWorkerTraceback(w http.ResponseWriter, req *http.Requ
 
 // handleWorkerCPUProfile serves /worker/cpu_profile.
 func (r *ReportHead) handleWorkerCPUProfile(w http.ResponseWriter, req *http.Request) {
+	if !profilingEnabled() {
+		writeProfilingDisabled(w)
+		return
+	}
 	q := req.URL.Query()
 	pidStr := q.Get("pid")
 	ip := q.Get("ip")
@@ -405,28 +538,14 @@ func (r *ReportHead) handleWorkerCPUProfile(w http.ResponseWriter, req *http.Req
 		http.Error(w, "pid is required", http.StatusBadRequest)
 		return
 	}
-	durationS := defaultCPUDurationS
-	if v := q.Get("duration"); v != "" {
-		durationS, err = strconv.Atoi(v)
-		if err != nil {
-			http.Error(w, "invalid duration", http.StatusBadRequest)
-			return
-		}
-	}
-	// The proto field is uint32: Python raises ValueError when assigning a
-	// negative duration, while Go would silently wrap it around to ~136 years
-	// and pin the worker for the whole profiling. Reject negatives explicitly.
-	if durationS < 0 {
-		http.Error(w, fmt.Sprintf("duration cannot be negative: %d.", durationS), http.StatusBadRequest)
-		return
-	}
-	if durationS > maxCPUDurationS {
-		http.Error(w, fmt.Sprintf("The max duration allowed is %d seconds: %d.", maxCPUDurationS, durationS), http.StatusBadRequest)
+	durationS, err := parseProfilingDuration(q, profilingEnvInt(envProfilingCPUDurationDefault, defaultCPUDurationS))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	format := q.Get("format")
 	if format == "" {
-		format = defaultCPUFormat
+		format = validatedProfilingFormat(envProfilingCPUFormatDefault, validCPUProfilingFormats, defaultCPUFormat)
 	}
 	native := q.Get("native") == "1"
 	release := r.acquireProfiling()
@@ -469,6 +588,10 @@ func (r *ReportHead) handleWorkerCPUProfile(w http.ResponseWriter, req *http.Req
 // in the Location header plus a 302, keeping the redirect semantics without a
 // separate logs module.
 func (r *ReportHead) handleWorkerGPUProfile(w http.ResponseWriter, req *http.Request) {
+	if !profilingEnabled() {
+		writeProfilingDisabled(w)
+		return
+	}
 	q := req.URL.Query()
 	pidStr := q.Get("pid")
 	ip := q.Get("ip")
@@ -556,13 +679,21 @@ func lastSlash(s string) int {
 // handleMemoryProfile serves /memory_profile. It supports both the worker
 // (pid + ip/node_id) and task (task_id + attempt_number + node_id) forms.
 func (r *ReportHead) handleMemoryProfile(w http.ResponseWriter, req *http.Request) {
+	if !profilingEnabled() {
+		writeProfilingDisabled(w)
+		return
+	}
 	q := req.URL.Query()
+	durationS, err := parseProfilingDuration(q, profilingEnvInt(envProfilingMemDurationDefault, defaultMemoryDurationS))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	isTask := q.Get("task_id") != ""
 
 	var pid int
 	var addrs *agentAddrs
 	var workerID string
-	var err error
 
 	if isTask {
 		attempt := q.Get("attempt_number")
@@ -623,17 +754,9 @@ func (r *ReportHead) handleMemoryProfile(w http.ResponseWriter, req *http.Reques
 		}
 	}
 
-	durationS := defaultMemoryDurationS
-	if v := q.Get("duration"); v != "" {
-		durationS, err = strconv.Atoi(v)
-		if err != nil {
-			http.Error(w, "invalid duration", http.StatusBadRequest)
-			return
-		}
-	}
 	format := q.Get("format")
 	if format == "" {
-		format = defaultMemoryFormat
+		format = validatedProfilingFormat(envProfilingMemoryFormatDefault, validMemoryProfilingFormats, defaultMemoryFormat)
 	}
 	native := q.Get("native") == "1"
 	leaks := q.Get("leaks") == "1"

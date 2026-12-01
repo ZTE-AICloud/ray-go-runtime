@@ -10,6 +10,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/ray-project/ray/go/internal/dashboard/auth"
 	"github.com/ray-project/ray/go/pkg/log"
 )
 
@@ -65,7 +66,7 @@ func (e *StatsExporter) Start(ctx context.Context, host string, port int) error 
 	mux.Handle("/metrics", promhttp.HandlerFor(e.registry, promhttp.HandlerOpts{}))
 	server := &http.Server{
 		Addr:    addr,
-		Handler: mux,
+		Handler: auth.MetricsAuthMiddleware(mux),
 		// Timeouts prevent slow/idle Prometheus scrapers from leaking
 		// goroutines, mirroring the head dashboard metrics server.
 		ReadTimeout:  10 * time.Second,

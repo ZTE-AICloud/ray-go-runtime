@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ray-project/ray/go/internal/dashboard/head"
@@ -107,11 +109,29 @@ func (s *StateHead) RegisterHTTP(mux *http.ServeMux) error {
 	mux.HandleFunc("GET /api/v0/tasks/timeline", s.handleTaskTimeline)
 	mux.HandleFunc("GET /api/v0/objects", s.handleList(s.api.ListObjects))
 	mux.HandleFunc("GET /api/v0/runtime_envs", s.handleList(s.api.ListRuntimeEnvs))
-	mux.HandleFunc("GET /api/v0/delay/{delay_s}", s.handleDelay)
+	mux.HandleFunc("GET /api/v0/runtime_env_redaction", s.handleRuntimeEnvRedaction)
+	if isDashboardModuleTestEnabled() {
+		mux.HandleFunc("GET /api/v0/delay/{delay_s}", s.handleDelay)
+	}
 	// The logs routes live on the StateHead in the Python dashboard; register
 	// them (idempotently) through the held LogHead.
 	s.logs.RegisterHTTP(mux)
 	return nil
+}
+
+// isDashboardModuleTestEnabled mirrors env_bool("RAY_DASHBOARD_MODULE_TEST", False)
+// in python/ray/dashboard/modules/state/state_head.py.
+func isDashboardModuleTestEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("RAY_DASHBOARD_MODULE_TEST")))
+	return v == "1" || v == "true"
+}
+
+// handleRuntimeEnvRedaction serves GET /api/v0/runtime_env_redaction, aligned
+// with StateHead.runtime_env_redaction in state_head.py.
+func (s *StateHead) handleRuntimeEnvRedaction(w http.ResponseWriter, r *http.Request) {
+	head.RESTResponseCamel(w, http.StatusOK, "", map[string]interface{}{
+		"redaction_enabled": head.RedactRuntimeEnvEnabled(),
+	})
 }
 
 // handleDelay serves GET /api/v0/delay/{delay_s}, a testing helper that sleeps
@@ -224,6 +244,11 @@ func (s *StateHead) handleList(fn func(context.Context, *head.ListApiOptions) (*
 			}
 			head.RESTResponse(w, http.StatusInternalServerError, err.Error(), map[string]interface{}{"result": nil})
 			return
+		}
+		if head.ShouldRedactRuntimeEnv(r) && resp != nil {
+			redacted := *resp
+			redacted.Result = head.RedactStateRows(resp.Result)
+			resp = &redacted
 		}
 		head.RESTResponse(w, http.StatusOK, "", map[string]interface{}{"result": resp})
 	}

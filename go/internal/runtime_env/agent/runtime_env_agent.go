@@ -128,8 +128,9 @@ func (rt *ReferenceTable) DecreaseReference(
 			rt.runtimeEnvRefs.Store(serializedEnv, refCount)
 		}
 	} else {
-		log.Log.V(0).Info("Runtime env does not exist", "serializedEnv", serializedEnv)
-		return fmt.Errorf("runtime env %s has no reference", serializedEnv)
+		redacted := runtime_env.RedactSerializedRuntimeEnv(serializedEnv)
+		log.Log.V(0).Info("Runtime env does not exist", "serializedEnv", redacted)
+		return fmt.Errorf("runtime env %s has no reference", redacted)
 	}
 
 	uris := rt.urisParser(env)
@@ -378,8 +379,8 @@ func (s *RuntimeEnvAgentService) GetOrCreateRuntimeEnv(
 		if ok && createdEnvResult != nil {
 			if createdEnvResult.Success {
 				log.Log.Info("Runtime env already created successfully",
-					"serialized_env", serializedEnv,
-					"context", createdEnvResult.Result,
+					"serialized_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv),
+					"context", runtime_env.RedactSerializedRuntimeEnvContext(createdEnvResult.Result),
 				)
 				return &runtime_env_agent_pb.GetOrCreateRuntimeEnvReply{
 					Status:                      runtime_env_agent_pb.AgentRpcStatus_AGENT_RPC_STATUS_OK,
@@ -387,13 +388,13 @@ func (s *RuntimeEnvAgentService) GetOrCreateRuntimeEnv(
 				}, nil
 			}
 			log.Log.Info("Runtime env already failed",
-				"serialized_env", serializedEnv,
+				"serialized_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv),
 				"err", createdEnvResult.Result,
 			)
 
 			if err := s.referenceTable.DecreaseReference(runtimeEnv, serializedEnv, request.SourceProcess); err != nil {
 				log.Log.Error(err, "Failed to decrease reference on cached failure",
-					"serialized_env", serializedEnv, "source_process", request.SourceProcess)
+					"serialized_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv), "source_process", request.SourceProcess)
 			}
 			return &runtime_env_agent_pb.GetOrCreateRuntimeEnvReply{
 				Status:       runtime_env_agent_pb.AgentRpcStatus_AGENT_RPC_STATUS_FAILED,
@@ -401,7 +402,7 @@ func (s *RuntimeEnvAgentService) GetOrCreateRuntimeEnv(
 			}, nil
 		}
 		// Unexpected cache entry type or nil: treat as a cache miss and recreate.
-		log.Log.V(0).Info("Invalid cached result type or nil, will recreate", "serialized_env", serializedEnv)
+		log.Log.V(0).Info("Invalid cached result type or nil, will recreate", "serialized_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv))
 	}
 
 	start := time.Now()
@@ -435,7 +436,7 @@ func (s *RuntimeEnvAgentService) GetOrCreateRuntimeEnv(
 		createdEnvResult.Result = errorMsg
 		if err := s.referenceTable.DecreaseReference(runtimeEnv, serializedEnv, request.SourceProcess); err != nil {
 			log.Log.Error(err, "Critical: Failed to decrease reference when creation failed - may cause reference leak",
-				"serialized_env", serializedEnv, "source_process", request.SourceProcess)
+				"serialized_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv), "source_process", request.SourceProcess)
 		}
 	}
 	s.envCache.Store(serializedEnv, createdEnvResult)
@@ -479,7 +480,7 @@ func (s *RuntimeEnvAgentService) createRuntimeEnvWithRetry(
 				log.Log.V(0).Info("Runtime env setup failed",
 					"attempt", i+1,
 					"max_retries", numRetries,
-					"serialized_env", request.SerializedRuntimeEnv,
+					"serialized_env", runtime_env.RedactSerializedRuntimeEnv(request.SerializedRuntimeEnv),
 					"error", errorMessage,
 				)
 				return
@@ -491,7 +492,7 @@ func (s *RuntimeEnvAgentService) createRuntimeEnvWithRetry(
 				log.Log.V(0).Info("Failed to serialize runtime env context",
 					"attempt", i+1,
 					"max_retries", numRetries,
-					"serialized_env", request.SerializedRuntimeEnv,
+					"serialized_env", runtime_env.RedactSerializedRuntimeEnv(request.SerializedRuntimeEnv),
 					"error", errorMessage,
 				)
 				return
@@ -507,7 +508,7 @@ func (s *RuntimeEnvAgentService) createRuntimeEnvWithRetry(
 
 	if errorMessage != "" {
 		log.Log.Info("Runtime env creation failed after retries",
-			"serialized_env", request.SerializedRuntimeEnv,
+			"serialized_env", runtime_env.RedactSerializedRuntimeEnv(request.SerializedRuntimeEnv),
 			"num_retries", numRetries,
 			"error", errorMessage,
 		)
@@ -515,8 +516,8 @@ func (s *RuntimeEnvAgentService) createRuntimeEnvWithRetry(
 	}
 
 	log.Log.Info("Successfully created runtime env",
-		"serialized_env", request.SerializedRuntimeEnv,
-		"runtime_env_context", serializedContext,
+		"serialized_env", runtime_env.RedactSerializedRuntimeEnv(request.SerializedRuntimeEnv),
+		"runtime_env_context", runtime_env.RedactSerializedRuntimeEnvContext(serializedContext),
 	)
 	return true, serializedContext, ""
 }
@@ -618,7 +619,7 @@ func (s *RuntimeEnvAgentService) DeleteRuntimeEnvIfPossible(
 
 	log.Log.Info("Got request from source process to decrease reference for runtime env",
 		"source_process", sourceProcess,
-		"serialized_runtime_env", serializedEnv,
+		"serialized_runtime_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv),
 	)
 
 	runtime_env, err := runtime_env.Deserialize(serializedEnv)
@@ -667,7 +668,7 @@ func (s *RuntimeEnvAgentService) GetRuntimeEnvsInfo(
 		serializedEnv := key.(string)
 		createEnvResult, ok := value.(*CreatedEnvResult)
 		if !ok || createEnvResult == nil {
-			log.Log.V(0).Info("Invalid cached result type or nil in GetRuntimeEnvsInfo", "serialized_env", serializedEnv)
+			log.Log.V(0).Info("Invalid cached result type or nil in GetRuntimeEnvsInfo", "serialized_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv))
 			return true
 		}
 
@@ -835,7 +836,7 @@ func (s *RuntimeEnvAgentService) unusedRuntimeEnvProcessor(serializedEnv string)
 	if cacheEnvs, exists := s.envCache.Load(serializedEnv); exists {
 		envResult, ok := cacheEnvs.(*CreatedEnvResult)
 		if !ok || envResult == nil {
-			log.Log.V(0).Info("Invalid cached result type or nil in unusedRuntimeEnvProcessor", "serialized_env", serializedEnv)
+			log.Log.V(0).Info("Invalid cached result type or nil in unusedRuntimeEnvProcessor", "serialized_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv))
 			return
 		}
 		if !envResult.Success {
@@ -844,13 +845,13 @@ func (s *RuntimeEnvAgentService) unusedRuntimeEnvProcessor(serializedEnv string)
 				time.Sleep(time.Duration(BadRuntimeEnvCacheTTLSeconds) * time.Second)
 				s.envCache.Delete(envToDelete)
 				log.Log.Info("Removed failed runtime env from cache",
-					"serialized_env", envToDelete,
+					"serialized_env", runtime_env.RedactSerializedRuntimeEnv(envToDelete),
 				)
 			}()
 		} else {
 			s.envCache.Delete(serializedEnv)
 			log.Log.Info("Removed successful runtime env from cache",
-				"serialized_env", serializedEnv,
+				"serialized_env", runtime_env.RedactSerializedRuntimeEnv(serializedEnv),
 			)
 		}
 	}

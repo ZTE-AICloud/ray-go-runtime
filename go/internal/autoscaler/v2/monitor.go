@@ -32,6 +32,7 @@ import (
 	"github.com/ray-project/ray/go/internal/autoscaler/v2/scheduler"
 	"github.com/ray-project/ray/go/internal/common"
 	"github.com/ray-project/ray/go/internal/common/usage"
+	"github.com/ray-project/ray/go/internal/dashboard/auth"
 	"github.com/ray-project/ray/go/internal/event"
 	"github.com/ray-project/ray/go/pkg/gcs"
 	"github.com/ray-project/ray/go/pkg/ids"
@@ -435,7 +436,7 @@ func (monitor *AutoscalerMonitor) createHTTPServer(port int, registry *prometheu
 
 	server := &http.Server{
 		Addr:         addr,
-		Handler:      mux,
+		Handler:      auth.MetricsAuthMiddleware(mux),
 		ReadTimeout:  10 * time.Second, // Read timeout
 		WriteTimeout: 10 * time.Second, // Write timeout
 		IdleTimeout:  60 * time.Second, // Idle connection timeout

@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/ray-project/ray/go/internal/runtime_env"
@@ -309,5 +310,26 @@ func TestUnusedRuntimeEnvProcessor(t *testing.T) {
 	// The env must be gone from the cache.
 	if _, exists := service.envCache.Load("{}"); exists {
 		t.Error("expected env to be deleted from cache")
+	}
+}
+
+func TestDecreaseReferenceRedactsSecretsInError(t *testing.T) {
+	service := newTestService()
+	serialized := `{"env_vars":{"API_SECRET":"super-secret-xyz"}}`
+	reply, err := service.DeleteRuntimeEnvIfPossible(context.Background(), &proto.DeleteRuntimeEnvIfPossibleRequest{
+		SerializedRuntimeEnv: serialized,
+		SourceProcess:        "test",
+	})
+	if err != nil {
+		t.Fatalf("unexpected rpc error: %v", err)
+	}
+	if reply.Status != proto.AgentRpcStatus_AGENT_RPC_STATUS_FAILED {
+		t.Fatalf("status = %v, want FAILED", reply.Status)
+	}
+	if strings.Contains(reply.ErrorMessage, "super-secret-xyz") {
+		t.Fatalf("secret leaked in error message: %q", reply.ErrorMessage)
+	}
+	if !strings.Contains(reply.ErrorMessage, runtime_env.RedactedPlaceholder) {
+		t.Fatalf("expected redacted placeholder in error message: %q", reply.ErrorMessage)
 	}
 }

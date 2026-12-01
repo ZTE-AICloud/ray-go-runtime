@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1375,9 +1376,76 @@ func (s *systemSource) procAttrs(pid int) map[string]interface{} {
 
 	cmd, err := readProcFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
 	if err == nil {
-		info["cmdline"] = splitCmdline(cmd)
+		info["cmdline"] = redactCmdline(splitCmdline(cmd))
 	}
 	return info
+}
+
+const (
+	serializedRuntimeEnvContextArgPrefix = "--serialized-runtime-env-context="
+	serializedRuntimeEnvContextArgFlag   = "--serialized-runtime-env-context"
+	runtimeEnvContextArgPrefix           = "--runtime-env-context="
+	runtimeEnvContextArgFlag             = "--runtime-env-context"
+	redactedPlaceholder                  = "<redacted>"
+)
+
+// redactCmdline masks env_vars values inside runtime-env context arguments on a
+// worker's command line before reporting process info to GCS, aligned with
+// _redact_cmdline in python/ray/dashboard/modules/reporter/reporter_agent.py.
+func redactCmdline(cmdline []string) []string {
+	if len(cmdline) == 0 {
+		return cmdline
+	}
+	out := make([]string, len(cmdline))
+	for i := 0; i < len(cmdline); i++ {
+		arg := cmdline[i]
+		switch {
+		case strings.HasPrefix(arg, serializedRuntimeEnvContextArgPrefix):
+			out[i] = serializedRuntimeEnvContextArgPrefix + redactSerializedRuntimeEnvContext(arg[len(serializedRuntimeEnvContextArgPrefix):])
+		case strings.HasPrefix(arg, runtimeEnvContextArgPrefix):
+			out[i] = runtimeEnvContextArgPrefix + redactSerializedRuntimeEnvContext(arg[len(runtimeEnvContextArgPrefix):])
+		case (arg == serializedRuntimeEnvContextArgFlag || arg == runtimeEnvContextArgFlag) && i+1 < len(cmdline):
+			out[i] = arg
+			i++
+			out[i] = redactSerializedRuntimeEnvContext(cmdline[i])
+		default:
+			out[i] = arg
+		}
+	}
+	return out
+}
+
+// redactSerializedRuntimeEnvContext masks env_vars values in a JSON-serialized
+// RuntimeEnvContext string, failing closed to "<redacted>" on malformed or
+// non-object JSON.
+func redactSerializedRuntimeEnvContext(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var parsed interface{}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return redactedPlaceholder
+	}
+	obj, ok := parsed.(map[string]interface{})
+	if !ok {
+		return redactedPlaceholder
+	}
+	envVars, ok := obj["env_vars"].(map[string]interface{})
+	if !ok || len(envVars) == 0 {
+		return raw
+	}
+	maskedVars := make(map[string]interface{}, len(envVars))
+	for k := range envVars {
+		maskedVars[k] = redactedPlaceholder
+	}
+	obj["env_vars"] = maskedVars
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return redactedPlaceholder
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 // commName reads /proc/<pid>/comm, the process name psutil reports through
