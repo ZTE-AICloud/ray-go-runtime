@@ -49,6 +49,7 @@ Usage:
 
 import argparse
 import asyncio
+import json
 import os
 import queue
 import shutil
@@ -59,17 +60,24 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 # Add Ray Python to path.
 RAY_PYTHON_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "../../python"
 )
-if RAY_PYTHON_PATH not in sys.path:
-    sys.path.insert(0, RAY_PYTHON_PATH)
 
-import ray  # noqa: E402
-from ray._private.gcs_pubsub import _AioSubscriber  # noqa: E402
-from ray.core.generated import pubsub_pb2  # noqa: E402
+
+def _import_ray():
+    """Lazy-import ray so --help, system_api, and auth checks need no _raylet.so."""
+    if RAY_PYTHON_PATH not in sys.path:
+        sys.path.insert(0, RAY_PYTHON_PATH)
+    import ray
+    from ray._private.gcs_pubsub import _AioSubscriber
+    from ray.core.generated import pubsub_pb2
+
+    return ray, _AioSubscriber, pubsub_pb2
+
 
 GO_SWITCHES = {
     "RAY_ENABLE_GO_SETUP_WORKER": "1",
@@ -189,10 +197,15 @@ def _auth_headers():
 
 
 def http_get(
-    path, host="127.0.0.1", port=DASHBOARD_PORT, timeout=DASHBOARD_HTTP_TIMEOUT
+    path,
+    host="127.0.0.1",
+    port=DASHBOARD_PORT,
+    timeout=DASHBOARD_HTTP_TIMEOUT,
+    headers=None,
 ):
     url = f"http://{host}:{port}{path}"
-    req = urllib.request.Request(url, headers=_auth_headers())
+    req_headers = _auth_headers() if headers is None else headers
+    req = urllib.request.Request(url, headers=req_headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode(errors="replace")
@@ -342,18 +355,24 @@ def _kill_leftover_components(session_dir):
 # ---------------------------------------------------------------------------
 
 
-class GcsAioLogSubscriber(_AioSubscriber):
-    """Subscribes to the RAY_LOG_CHANNEL and yields received LogBatch messages."""
+def _make_log_subscriber(address):
+    """Create a RAY_LOG_CHANNEL subscriber with lazy Ray imports."""
+    _, _AioSubscriber, pubsub_pb2 = _import_ray()
 
-    def __init__(self, address):
-        super().__init__(pubsub_pb2.RAY_LOG_CHANNEL, address=address)
+    class GcsAioLogSubscriber(_AioSubscriber):
+        """Subscribes to the RAY_LOG_CHANNEL and yields received LogBatch messages."""
 
-    async def poll_log_batch(self, timeout=None):
-        await self._poll(timeout=timeout)
-        if len(self._queue) == 0:
-            return None
-        msg = self._queue.popleft()
-        return msg.log_batch_message
+        def __init__(self, addr):
+            super().__init__(pubsub_pb2.RAY_LOG_CHANNEL, address=addr)
+
+        async def poll_log_batch(self, timeout=None):
+            await self._poll(timeout=timeout)
+            if len(self._queue) == 0:
+                return None
+            msg = self._queue.popleft()
+            return msg.log_batch_message
+
+    return GcsAioLogSubscriber(address)
 
 
 def _subscriber_worker(gcs_addr, out_queue, stop_event, error_list):
@@ -362,7 +381,7 @@ def _subscriber_worker(gcs_addr, out_queue, stop_event, error_list):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        sub = GcsAioLogSubscriber(gcs_addr)
+        sub = _make_log_subscriber(gcs_addr)
         loop.run_until_complete(sub.subscribe())
     except Exception as e:  # noqa: BLE001
         error_list.append(e)
@@ -436,6 +455,7 @@ def check_log_monitor(session_dir, logs_dir, gcs_addr):
 
     # Emit worker logs while a RAY_LOG_CHANNEL subscriber is listening.
     def emit_worker_logs():
+        ray, _, _ = _import_ray()
         ray.init(address="auto", namespace="go_e2e_log_monitor")
         try:
 
@@ -557,6 +577,122 @@ def check_dashboard(session_dir):
     )
 
 
+def _first_node_id(payload):
+    """Return the first node_id string found anywhere in a nodes payload.
+
+    The /api/v0/nodes response shape differs between the Python and the Go
+    dashboard head (list vs dump layout), so walk the payload instead of
+    pinning one envelope.
+    """
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if key == "node_id" and isinstance(value, str) and value:
+                return value
+            found = _first_node_id(value)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _first_node_id(item)
+            if found:
+                return found
+    return None
+
+
+def check_system_api(host="127.0.0.1", port=DASHBOARD_PORT):
+    """Verify core dashboard head system APIs respond with valid JSON."""
+    print("\n===== go system_api =====")
+    endpoints = (
+        "/api/version",
+        "/api/v0/nodes",
+        "/api/v0/actors",
+        "/api/v0/logs",
+        "/api/cluster_status",
+    )
+    summaries = {}
+    node_id = None
+    for path in endpoints:
+        request_path = path
+        # Both dashboard heads reject a logs query without node_id/node_ip,
+        # so pick a node from the /api/v0/nodes reply fetched earlier.
+        if path == "/api/v0/logs" and node_id:
+            request_path = f"{path}?node_id={node_id}"
+        status, body = http_get(request_path, host=host, port=port, timeout=15)
+        if status != 200:
+            raise AssertionError(
+                f"GET {request_path} returned HTTP {status}: {body[:200]}"
+            )
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(
+                f"GET {request_path} returned invalid JSON: {exc}"
+            ) from exc
+        if path == "/api/v0/nodes" and node_id is None:
+            node_id = _first_node_id(payload)
+        summaries[path] = (
+            list(payload.keys())
+            if isinstance(payload, dict)
+            else type(payload).__name__
+        )
+        print(f"[ok] GET {request_path} -> HTTP 200 (keys={summaries[path]})")
+    return summaries
+
+
+def check_auth_negative(host="127.0.0.1", port=DASHBOARD_PORT):
+    """Verify token authentication rejects missing/invalid bearer tokens."""
+    print("\n===== go auth =====")
+    mode = os.environ.get("RAY_AUTH_MODE", "disabled").lower()
+    if mode != "token":
+        print("[skip] RAY_AUTH_MODE != token; auth negative checks skipped")
+        return "NOT-RUN"
+
+    for label, hdrs in (
+        ("missing", {}),
+        ("invalid", {"Authorization": "Bearer invalid-token"}),
+    ):
+        status, body = http_get(
+            "/api/version", host=host, port=port, timeout=10, headers=hdrs
+        )
+        if status not in (401, 403):
+            raise AssertionError(
+                f"{label} token on /api/version returned HTTP {status}, expected 401/403: {body[:200]}"
+            )
+        print(f"[ok] {label} token rejected with HTTP {status}")
+
+    status, body = http_get("/api/version", host=host, port=port, timeout=10)
+    if status != 200:
+        raise AssertionError(
+            f"valid token on /api/version returned HTTP {status}: {body[:200]}"
+        )
+    print("[ok] valid token accepted with HTTP 200")
+    return "PASS"
+
+
+def write_json_report(path, case_records, ray_address):
+    """Write structured JSON results compatible with the report renderer."""
+    out_dir = os.path.dirname(os.path.abspath(path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    summary = {
+        "total": len(case_records),
+        "pass": sum(1 for c in case_records if c["verdict"] == "PASS"),
+        "pass_limited": sum(1 for c in case_records if c["verdict"] == "PASS(limited)"),
+        "fail": sum(1 for c in case_records if c["verdict"] == "FAIL"),
+        "not_run": sum(1 for c in case_records if c["verdict"] == "NOT-RUN"),
+    }
+    payload = {
+        "source": "test_go_system_components.py",
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "cluster_address": ray_address,
+        "summary": summary,
+        "cases": case_records,
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -573,35 +709,89 @@ def _session_logs_dir():
 
 
 def run(
-    component="all", ray_address="127.0.0.1:6379", keep_cluster=False, no_start=False
+    component="all",
+    ray_address="127.0.0.1:6379",
+    keep_cluster=False,
+    no_start=False,
+    dashboard_host="127.0.0.1",
+    dashboard_port=DASHBOARD_PORT,
+    json_report=None,
 ):
     """Run the selected checks and return a list of (component, error) failures."""
     _configure_auth_env()
     if not no_start:
         start_cluster()
-    logs_dir = _session_logs_dir()
-    session_dir = os.path.dirname(logs_dir)
-    print(f"[info] session logs dir: {logs_dir}")
+
+    need_session_dir = component in ("all", "log_monitor", "dashboard")
+    logs_dir = None
+    session_dir = None
+    if need_session_dir:
+        logs_dir = _session_logs_dir()
+        session_dir = os.path.dirname(logs_dir)
+        print(f"[info] session logs dir: {logs_dir}")
 
     failed = []
+    records = []
+
+    def _record(case_id, group, fn):
+        t0 = time.monotonic()
+        try:
+            res = fn()
+        except AssertionError as e:
+            dur = round(time.monotonic() - t0, 3)
+            print(f"[FAIL] {case_id}: {e}")
+            failed.append((case_id, str(e)))
+            records.append(
+                {
+                    "case_id": case_id,
+                    "group": group,
+                    "verdict": "FAIL",
+                    "duration_s": dur,
+                    "summary": str(e),
+                }
+            )
+        else:
+            dur = round(time.monotonic() - t0, 3)
+            verdict = "NOT-RUN" if res == "NOT-RUN" else "PASS"
+            print(f"[{verdict}] {case_id}")
+            records.append(
+                {
+                    "case_id": case_id,
+                    "group": group,
+                    "verdict": verdict,
+                    "duration_s": dur,
+                    "summary": f"{case_id} {verdict.lower()}",
+                }
+            )
+
     try:
         if component in ("all", "log_monitor"):
-            try:
-                check_log_monitor(session_dir, logs_dir, ray_address)
-            except AssertionError as e:
-                print(f"[FAIL] log_monitor: {e}")
-                failed.append(("log_monitor", str(e)))
-            else:
-                print("[PASS] log_monitor")
+            _record(
+                "log_monitor",
+                "system_component",
+                lambda: check_log_monitor(session_dir, logs_dir, ray_address),
+            )
         if component in ("all", "dashboard"):
-            try:
-                check_dashboard(session_dir)
-            except AssertionError as e:
-                print(f"[FAIL] dashboard: {e}")
-                failed.append(("dashboard", str(e)))
-            else:
-                print("[PASS] dashboard")
+            _record(
+                "dashboard",
+                "system_component",
+                lambda: check_dashboard(session_dir),
+            )
+        if component in ("all", "system_api"):
+            _record(
+                "system_api",
+                "system_component",
+                lambda: check_system_api(host=dashboard_host, port=dashboard_port),
+            )
+        if component in ("all", "auth"):
+            _record(
+                "auth",
+                "security_resilience",
+                lambda: check_auth_negative(host=dashboard_host, port=dashboard_port),
+            )
     finally:
+        if json_report:
+            write_json_report(json_report, records, ray_address)
         # --no-start reuses a user-owned cluster; never tear it down implicitly.
         if not keep_cluster and not no_start:
             stop_cluster(session_dir)
@@ -611,12 +801,30 @@ def run(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--component", choices=["all", "log_monitor", "dashboard"], default="all"
+        "--component",
+        choices=["all", "log_monitor", "dashboard", "system_api", "auth"],
+        default="all",
     )
     parser.add_argument(
         "--ray-address",
         default="127.0.0.1:6379",
         help="GCS address used for the RAY_LOG_CHANNEL subscriber",
+    )
+    parser.add_argument(
+        "--dashboard-host",
+        default="127.0.0.1",
+        help="Dashboard host for system_api and auth checks",
+    )
+    parser.add_argument(
+        "--dashboard-port",
+        type=int,
+        default=DASHBOARD_PORT,
+        help="Dashboard port for system_api and auth checks",
+    )
+    parser.add_argument(
+        "--json-report",
+        default=None,
+        help="Optional path to write structured JSON results",
     )
     parser.add_argument(
         "--keep-cluster", action="store_true", help="do not run `ray stop` at the end"
@@ -628,7 +836,15 @@ def main():
     )
     args = parser.parse_args()
 
-    failed = run(args.component, args.ray_address, args.keep_cluster, args.no_start)
+    failed = run(
+        args.component,
+        args.ray_address,
+        args.keep_cluster,
+        args.no_start,
+        dashboard_host=args.dashboard_host,
+        dashboard_port=args.dashboard_port,
+        json_report=args.json_report,
+    )
     if failed:
         print("\nRESULT: FAIL")
         for name, err in failed:

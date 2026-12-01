@@ -3,13 +3,15 @@
 # run_fleet.sh -- scripted runner for the Ray Go E2E driver fleet.
 #
 # Usage:
-#   run_fleet.sh [--phase 1|2] [--driver NAME] [--timeout-scale N]
-#                [--cluster-address ADDR] [--results-dir DIR] [--dry-run]
+#   run_fleet.sh [--phase 1|2|all] [--driver NAME] [--timeout-scale N]
+#                [--cluster-address ADDR] [--results-dir DIR]
+#                [--json-out PATH] [--dry-run]
 #
 # Options:
-#   --phase 1|2          Which fleet phase to run (default 1). Phase 1 is the
+#   --phase 1|2|all      Which fleet phase to run (default 1). Phase 1 is the
 #                        single-language driver set; phase 2 is the
-#                        cross-language set (Go<->Python, Go<->C++, runtime env).
+#                        cross-language set (Go<->Python, Go<->C++, runtime env);
+#                        "all" runs both phases in sequence.
 #   --driver NAME        Run only the named driver; repeatable. Without it,
 #                        every driver in the selected phase runs.
 #   --timeout-scale N    Export RAY_GO_E2E_TIMEOUT_SCALE=N for the submissions
@@ -19,6 +21,8 @@
 #                        Default: $RAY_ADDRESS when set, otherwise "auto".
 #   --results-dir DIR    Where the per-driver logs and the summary are written.
 #                        Default: ./fleet-results-<UTC timestamp>.
+#   --json-out PATH      Structured JSON report output path.
+#                        Default: <results-dir>/results.json.
 #   --dry-run            Perform every environment check and print the exact
 #                        build, stage and submit commands, submitting nothing.
 #                        Checks that depend on build outputs (the userfuncs
@@ -61,6 +65,7 @@ PHASE=1
 DRY_RUN=0
 SCALE=1
 RESULTS=""
+JSON_OUT=""
 SELECTED=()
 # Default the cluster address to the exported RAY_ADDRESS, else "auto" so the
 # direct lane can hand the address straight to ray.init().
@@ -134,12 +139,14 @@ parse_args() {
         shift 2
         ;;
       --results-dir) RESULTS="${2:?--results-dir needs a value}"; shift 2 ;;
+      --json-out) JSON_OUT="${2:?--json-out needs a value}"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown argument '$1' (see --help)" ;;
     esac
   done
-  [[ "$PHASE" == "1" || "$PHASE" == "2" ]] || die "--phase must be 1 or 2 (got '$PHASE')"
+  [[ "$PHASE" == "1" || "$PHASE" == "2" || "$PHASE" == "all" ]] \
+    || die "--phase must be 1, 2, or all (got '$PHASE')"
   export RAY_GO_E2E_TIMEOUT_SCALE="$SCALE"
 }
 
@@ -186,7 +193,8 @@ direct_row_selected() {
   local row exec_ phase driver extra args want
   for row in "${DRIVER_TABLE[@]}"; do
     IFS='|' read -r exec_ phase driver extra args <<<"$row"
-    [[ "$phase" == "$PHASE" && "$exec_" == "direct" ]] || continue
+    [[ "$PHASE" == "all" || "$phase" == "$PHASE" ]] || continue
+    [[ "$exec_" == "direct" ]] || continue
     [[ ${#SELECTED[@]} -eq 0 ]] && return 0
     for want in "${SELECTED[@]}"; do
       [[ "$want" == "$driver" ]] && return 0
@@ -436,7 +444,7 @@ select_rows() {
   local row exec_ phase driver extra args want
   for row in "${DRIVER_TABLE[@]}"; do
     IFS='|' read -r exec_ phase driver extra args <<<"$row"
-    [[ "$phase" == "$PHASE" ]] || continue
+    [[ "$PHASE" == "all" || "$phase" == "$PHASE" ]] || continue
     if [[ ${#SELECTED[@]} -gt 0 ]]; then
       local match=0
       for want in "${SELECTED[@]}"; do
@@ -463,7 +471,7 @@ check_driver_names() {
       IFS='|' read -r exec_ phase driver extra args <<<"$row"
       [[ "$driver" == "$want" ]] || continue
       in_table=1
-      if [[ "$phase" == "$PHASE" ]]; then in_phase=1; else other_phase="$phase"; fi
+      if [[ "$PHASE" == "all" || "$phase" == "$PHASE" ]]; then in_phase=1; else other_phase="$phase"; fi
     done
     [[ $in_table -eq 1 ]] || die "no driver named '$want' in the fleet table"
     [[ $in_phase -eq 1 ]] \
@@ -471,10 +479,72 @@ check_driver_names() {
   done
 }
 
+# write_results_json OUT_PATH PHASE CLUSTER_ADDR: reads tab-delimited records
+# from stdin and writes a structured JSON summary for downstream report tools.
+write_results_json() {
+  local out_path="$1" phase="$2" cluster_addr="$3"
+  mkdir -p "$(dirname "$out_path")"
+  python3 - "$out_path" "$phase" "$cluster_addr" <<'PY'
+import json
+import sys
+from datetime import datetime, timezone
+
+out_path, phase, cluster_addr = sys.argv[1:4]
+cases = []
+for raw in sys.stdin:
+    raw = raw.rstrip("\n")
+    if not raw:
+        continue
+    parts = raw.split("\t")
+    if len(parts) < 8:
+        continue
+    driver, args, row_phase, exec_mode, verdict, exit_code, duration_s, log_path, summary = (
+        parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7],
+        "\t".join(parts[8:]) if len(parts) > 8 else "",
+    )
+    group = "core_execution" if row_phase == "1" else "cross_language"
+    case_id = f"{driver}{args}"
+    cases.append({
+        "case_id": case_id,
+        "driver": driver,
+        "args": args,
+        "phase": row_phase,
+        "group": group,
+        "exec_mode": exec_mode,
+        "verdict": verdict,
+        "exit_code": int(exit_code) if exit_code.lstrip("-").isdigit() else None,
+        "duration_s": float(duration_s) if duration_s else 0.0,
+        "log_path": log_path,
+        "summary": summary,
+    })
+
+passed = sum(1 for c in cases if c["verdict"] == "PASS")
+failed = sum(1 for c in cases if c["verdict"] == "FAIL")
+payload = {
+    "source": "run_fleet.sh",
+    "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "phase": phase,
+    "cluster_address": cluster_addr,
+    "summary": {
+        "total": len(cases),
+        "pass": passed,
+        "pass_limited": 0,
+        "fail": failed,
+        "not_run": 0,
+    },
+    "cases": cases,
+}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2, ensure_ascii=False)
+    fh.write("\n")
+PY
+}
+
 main() {
   parse_args "$@"
   load_driver_table
   [[ -n "$RESULTS" ]] || RESULTS="./fleet-results-$(date -u +%Y%m%dT%H%M%SZ)"
+  [[ -n "$JSON_OUT" ]] || JSON_OUT="$RESULTS/results.json"
 
   check_driver_names
 
@@ -492,24 +562,34 @@ main() {
     mkdir -p "$RESULTS"
   fi
   printf 'results dir: %s\n' "$RESULTS"
+  printf 'json out: %s\n' "$JSON_OUT"
 
   build_tree
 
   local -a results=()
-  local exec_ phase driver extra args log verdict
+  local -a json_records=()
+  local exec_ phase driver extra args log verdict start_ts end_ts dur_s rc status_word
   local failed=0
   for row in "${rows[@]}"; do
     IFS='|' read -r exec_ phase driver extra args <<<"$row"
     printf '\n-- %s %s%s\n' "$exec_" "$driver" "${args:+ $args}"
+    start_ts="$(date +%s)"
     run_driver "$exec_" "$driver" "$args" "$extra"
     [[ $DRY_RUN -eq 1 ]] && continue
+    end_ts="$(date +%s)"
+    dur_s=$((end_ts - start_ts))
     log="$RESULTS/$(log_stem "$driver" "$args").log"
+    rc="1"
+    [[ -f "$log.exit" ]] && rc="$(cat "$log.exit")"
     if verdict="$(compare "$driver" "$log" "$args")"; then
+      status_word="PASS"
       results+=("$verdict")
     else
+      status_word="FAIL"
       results+=("$verdict")
       failed=$((failed + 1))
     fi
+    json_records+=("${driver}"$'\t'"${args}"$'\t'"${phase}"$'\t'"${exec_}"$'\t'"${status_word}"$'\t'"${rc}"$'\t'"${dur_s}"$'\t'"${log}"$'\t'"${verdict}")
     printf '   %s\n' "$verdict"
   done
 
@@ -519,9 +599,12 @@ main() {
     return 0
   fi
 
+  printf '%s\n' "${json_records[@]}" | write_results_json "$JSON_OUT" "$PHASE" "$CLUSTER_ADDRESS"
+
   printf '\n===== fleet summary (phase %s) =====\n' "$PHASE"
   printf '%s\n' "${results[@]}" | tee "$RESULTS/summary.txt"
   printf 'logs: %s\n' "$RESULTS"
+  printf 'json: %s\n' "$JSON_OUT"
   if [[ $failed -gt 0 ]]; then
     printf '%d of %d driver run(s) failed\n' "$failed" "${#rows[@]}" >&2
     return 1
