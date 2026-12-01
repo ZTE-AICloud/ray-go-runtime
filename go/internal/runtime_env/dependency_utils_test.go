@@ -489,3 +489,55 @@ func TestGetRequirementsFileFilenameMatching(t *testing.T) {
 		})
 	}
 }
+
+func TestWithCheckRay_DetectsVersionOverwrite(t *testing.T) {
+	tmpDir := t.TempDir()
+	versionFile := filepath.Join(tmpDir, "mock_ray_ver.txt")
+	if err := os.WriteFile(versionFile, []byte("3.0.0 /sys/site-packages/ray"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake python interpreter that reads the target path from the -c snippet
+	// and writes the current versionFile contents into it.
+	fakePy := filepath.Join(tmpDir, "fake_python.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+# Extract the quoted path from open("...", "wt") in $2
+outpath=$(printf '%%s' "$2" | sed -n 's/.*open("\([^"]*\)".*/\1/p')
+cat %q > "$outpath"
+`, versionFile)
+	if err := os.WriteFile(fakePy, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := withCheckRay(context.Background(), fakePy, tmpDir, func() error {
+		// Simulate pip install overwriting Ray with a different version.
+		return os.WriteFile(versionFile, []byte("2.0.0 /venv/site-packages/ray"), 0644)
+	})
+	if err == nil {
+		t.Fatal("expected withCheckRay to fail when Ray version changes during install")
+	}
+	if !strings.Contains(err.Error(), "Changing the ray version is not allowed") {
+		t.Errorf("unexpected error message: %v", err)
+	}
+}
+
+func TestCheckRay_DetectsVersionMismatch(t *testing.T) {
+	t.Setenv("RAY_VERSION", "3.0.0")
+	tmpDir := t.TempDir()
+	fakePy := filepath.Join(tmpDir, "fake_python.sh")
+	script := `#!/bin/sh
+outpath=$(printf '%s' "$2" | sed -n 's/.*open("\([^"]*\)".*/\1/p')
+printf '1.9.0 /fake/ray' > "$outpath"
+`
+	if err := os.WriteFile(fakePy, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	err := checkRay(context.Background(), fakePy, tmpDir)
+	if err == nil {
+		t.Fatal("expected checkRay to detect version mismatch against RAY_VERSION")
+	}
+	if !strings.Contains(err.Error(), "Changing the ray version is not allowed") {
+		t.Errorf("unexpected error message: %v", err)
+	}
+}

@@ -584,3 +584,44 @@ func TestURICache_EdgeCases(t *testing.T) {
 		assert.True(t, cache.Contains(""))
 	})
 }
+
+func TestURICache_PartialLRUEviction(t *testing.T) {
+	var deletedURIs []string
+	sizes := map[string]int64{
+		"test://uri1": 100,
+		"test://uri2": 100,
+		"test://uri3": 100,
+		"test://uri4": 50,
+	}
+	deleteFn := func(uri string) int64 {
+		deletedURIs = append(deletedURIs, uri)
+		return sizes[uri]
+	}
+
+	cache := NewURICache(
+		WithMaxTotalSizeBytes(300),
+		WithDeleteFn(deleteFn),
+		WithDebugMode(true),
+	)
+
+	// Add 3 URIs totaling 300 bytes (at quota) and mark them unused in order 1, 2, 3.
+	cache.Add("test://uri1", 100)
+	cache.Add("test://uri2", 100)
+	cache.Add("test://uri3", 100)
+	cache.MarkUnused("test://uri1")
+	cache.MarkUnused("test://uri2")
+	cache.MarkUnused("test://uri3")
+
+	assert.Empty(t, deletedURIs)
+
+	// Adding 50 bytes puts total at 350 > 300; only the oldest unused URI (uri1, 100 bytes)
+	// should be evicted to bring total down to 250 <= 300. uri2 and uri3 must survive.
+	cache.Add("test://uri4", 50)
+
+	assert.Equal(t, []string{"test://uri1"}, deletedURIs)
+	assert.False(t, cache.Contains("test://uri1"))
+	assert.True(t, cache.Contains("test://uri2"))
+	assert.True(t, cache.Contains("test://uri3"))
+	assert.True(t, cache.Contains("test://uri4"))
+	assert.Equal(t, int64(250), cache.GetTotalSizeBytes())
+}

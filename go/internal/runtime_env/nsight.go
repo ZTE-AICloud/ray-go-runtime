@@ -124,7 +124,11 @@ func (p *NsightPlugin) Create(ctx context.Context, uri string, runtimeEnv *Runti
 		return 0, fmt.Errorf("create nsight plugin: nsight profile failed to run with the following error message:\n%s", errMsg)
 	}
 
-	configMap["o"] = filepath.Join(p.nsightDir, configMap["o"])
+	outputPattern := configMap["o"]
+	if outputPattern == "" {
+		outputPattern = nsightDefaultConfig["o"]
+	}
+	configMap["o"] = filepath.Join(p.nsightDir, outputPattern)
 	parsedCmd := p.parseNsightConfig(configMap)
 	p.nsightMutex.Lock()
 	p.nsightCmd = parsedCmd
@@ -190,7 +194,7 @@ func (p *NsightPlugin) checkNsightScript(ctx context.Context, nsightConfig map[s
 }
 
 func sysExecutable() string {
-	executable, err := os.Executable()
+	executable, err := getPythonExecutable()
 	if err != nil {
 		return "python"
 	}

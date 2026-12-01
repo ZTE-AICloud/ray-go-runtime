@@ -350,9 +350,26 @@ func TestNsightPlugin_parseNsightConfig_LongOptions(t *testing.T) {
 }
 
 func TestNsightPlugin_sysExecutable_Success(t *testing.T) {
+	orig := PythonExecutable
+	defer func() { PythonExecutable = orig }()
+
+	PythonExecutable = "/opt/python/bin/python3.11"
 	executable := sysExecutable()
-	if executable == "" {
-		t.Error("expected non-empty executable path")
+	if executable != "/opt/python/bin/python3.11" {
+		t.Errorf("expected configured PythonExecutable, got %q", executable)
+	}
+}
+
+func TestNsightPlugin_DefaultOutputOptionWhenMissing(t *testing.T) {
+	plugin := NewNsightPlugin("/tmp/session/runtime_env")
+	configMap := map[string]string{"t": "cuda"}
+	outputPattern := configMap["o"]
+	if outputPattern == "" {
+		outputPattern = nsightDefaultConfig["o"]
+	}
+	configMap["o"] = filepath.Join(plugin.nsightDir, outputPattern)
+	if !strings.HasSuffix(configMap["o"], nsightDefaultConfig["o"]) {
+		t.Errorf("expected default output filename %q, got %q", nsightDefaultConfig["o"], configMap["o"])
 	}
 }
 

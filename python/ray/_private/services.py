@@ -2145,6 +2145,7 @@ def start_raylet(
             node_id,
             runtime_env_agent_stdout_filepath,
             runtime_env_agent_stderr_filepath,
+            runtime_env_agent_log_filepath,
         )
     else:
         runtime_env_agent_command = [
@@ -2499,6 +2500,7 @@ def build_go_runtime_env_agent_command(
     node_id: str,
     runtime_env_agent_stdout_filepath: Optional[str] = None,
     runtime_env_agent_stderr_filepath: Optional[str] = None,
+    runtime_env_agent_log_filepath: Optional[str] = None,
 ):
     command = [
         RAYGO_EXECUTABLE,
@@ -2520,6 +2522,22 @@ def build_go_runtime_env_agent_command(
         command.append(f"--stdout-filepath={runtime_env_agent_stdout_filepath}")
     if runtime_env_agent_stderr_filepath:
         command.append(f"--stderr-filepath={runtime_env_agent_stderr_filepath}")
+    if runtime_env_agent_log_filepath:
+        command.append(
+            f"--logging-filename={os.path.basename(runtime_env_agent_log_filepath)}"
+        )
+    if (
+        runtime_env_agent_stdout_filepath is None
+        and runtime_env_agent_stderr_filepath is None
+    ):
+        # If not redirecting logging to files, unset log filename.
+        # This will cause log records to go to stderr.
+        command.append("--logging-filename=")
+        # Use stderr log format with the component name as a message prefix.
+        logging_format = ray_constants.LOGGER_FORMAT_STDERR.format(
+            component=ray_constants.PROCESS_TYPE_RUNTIME_ENV_AGENT
+        )
+        command.append(f"--logging-format={logging_format}")
     return command
 
 

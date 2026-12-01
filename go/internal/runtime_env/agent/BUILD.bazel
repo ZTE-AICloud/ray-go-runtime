@@ -18,6 +18,7 @@ go_library(
     name = "agent",
     srcs = [
         "http_server.go",
+        "parent_watcher.go",
         "runtime_env_agent.go",
         "runtime_env_consts.go",
     ],
@@ -42,6 +43,7 @@ go_test(
     name = "agent_test",
     srcs = [
         "http_server_test.go",
+        "parent_watcher_test.go",
         "runtime_env_agent_test.go",
         "runtime_env_consts_test.go",
     ],

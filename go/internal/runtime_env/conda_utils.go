@@ -407,19 +407,30 @@ func execCmdStreamToLogger(ctx context.Context, cmd []string, logger logr.Logger
 	}
 
 	command := exec.CommandContext(ctx, cmd[0], cmd[1:]...)
-
-	// Merge stdout and stderr into the same pipe.
-	stdoutPipe, err := command.StdoutPipe()
-	if err != nil {
-		return -1, "", fmt.Errorf("failed to create stdout pipe: %w", err)
+	if wd, ok := CreateWorkingDirFromContext(ctx); ok {
+		command.Env = append(os.Environ(), RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR+"="+wd)
 	}
+
+	// Merge stdout and stderr into the same OS pipe so stderr output is captured.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return -1, "", fmt.Errorf("failed to create output pipe: %w", err)
+	}
+	command.Stdout = pw
+	command.Stderr = pw
 
 	if err := command.Start(); err != nil {
+		pw.Close()
+		pr.Close()
 		return -1, "", fmt.Errorf("failed to start command: %w", err)
 	}
+	// Close the write end in the parent so reading pr reaches EOF when the child exits.
+	pw.Close()
+	defer pr.Close()
 
 	lastNLines := make([]string, 0, n)
-	scanner := bufio.NewScanner(stdoutPipe)
+	scanner := bufio.NewScanner(pr)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())

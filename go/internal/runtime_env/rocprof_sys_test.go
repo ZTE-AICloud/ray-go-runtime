@@ -342,12 +342,53 @@ func TestRocProfSysPlugin_ModifyContext_WithConfig(t *testing.T) {
 		t.Errorf("expected no error, got: %v", err)
 	}
 
-	if !strings.HasPrefix(ctx.PyExecutable, "rocprof-sys-python") {
-		t.Errorf("expected PyExecutable to start with 'rocprof-sys-python', got: %s", ctx.PyExecutable)
+	if ctx.PyExecutable != "rocprof-sys-python -F true --" {
+		t.Errorf("expected PyExecutable = 'rocprof-sys-python -F true --' (without duplicating previous PyExecutable), got: %s", ctx.PyExecutable)
 	}
 
 	if _, ok := ctx.EnvVars["ROCPROFSYS_TIME_OUTPUT"]; !ok {
 		t.Error("expected ROCPROFSYS_TIME_OUTPUT to be set in EnvVars")
+	}
+}
+
+func TestRocProfSysPlugin_ModifyContext_NilEnvVars(t *testing.T) {
+	plugin := NewRocProfSysPlugin("/tmp/test")
+	plugin.rocprofSysMutex.Lock()
+	plugin.rocprofSysCmd = []string{"rocprof-sys-python", "-F", "true", "--"}
+	plugin.rocprofSysEnv = map[string]string{"ROCPROFSYS_OUTPUT_PATH": "/tmp/logs/rocprof_sys"}
+	plugin.rocprofSysMutex.Unlock()
+
+	ctx := &RuntimeEnvContext{
+		PyExecutable: "/usr/bin/python",
+		EnvVars:      nil,
+	}
+	if err := plugin.ModifyContext(nil, nil, ctx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ctx.PyExecutable != "rocprof-sys-python -F true --" {
+		t.Errorf("unexpected PyExecutable: %s", ctx.PyExecutable)
+	}
+	if ctx.EnvVars["ROCPROFSYS_OUTPUT_PATH"] != "/tmp/logs/rocprof_sys" {
+		t.Errorf("expected ROCPROFSYS_OUTPUT_PATH set on nil EnvVars, got %v", ctx.EnvVars)
+	}
+}
+
+func TestRocProfSysPlugin_SetEnvOutputPath_DefaultConfigMapStringString(t *testing.T) {
+	configCopy := cloneRocProfSysConfig(rocProfSysDefaultConfig)
+	setRocProfSysEnvOutputPath(configCopy, "/tmp/out_dir")
+
+	_, parsedEnv := NewRocProfSysPlugin("/tmp/test").parseRocProfSysConfig(configCopy)
+	if parsedEnv["ROCPROFSYS_OUTPUT_PATH"] != "/tmp/out_dir" {
+		t.Errorf("expected ROCPROFSYS_OUTPUT_PATH='/tmp/out_dir', got %q", parsedEnv["ROCPROFSYS_OUTPUT_PATH"])
+	}
+	if parsedEnv["ROCPROFSYS_TIME_OUTPUT"] != "false" {
+		t.Errorf("expected existing default env vars preserved, got %v", parsedEnv)
+	}
+	// Global rocProfSysDefaultConfig must not be mutated.
+	if defaultEnv, ok := rocProfSysDefaultConfig["env"].(map[string]string); ok {
+		if _, exists := defaultEnv["ROCPROFSYS_OUTPUT_PATH"]; exists {
+			t.Error("expected global rocProfSysDefaultConfig not to be mutated")
+		}
 	}
 }
 

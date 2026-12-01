@@ -606,7 +606,7 @@ func TestCheckOutputCmdWithLargeOutput(t *testing.T) {
 	cmd := []string{"sh", "-c", "for i in $(seq 1 100); do echo \"Line $i\"; done"}
 	cmdIndexGen := newCmdIndexGen()
 
-	output, err := checkOutputCmd(ctx, cmd, tmpDir, make(map[string]string), cmdIndexGen)
+	output, err := checkOutputCmd(ctx, cmd, tmpDir, nil, cmdIndexGen)
 
 	if err != nil {
 		t.Errorf("checkOutputCmd() unexpected error: %v", err)
@@ -621,5 +621,45 @@ func TestCheckOutputCmdWithLargeOutput(t *testing.T) {
 	// Check the last line.
 	if !strings.Contains(output, "Line 100") {
 		t.Errorf("checkOutputCmd() output missing last line: %s", output)
+	}
+}
+
+func TestCheckOutputCmd_EmptyMapIsolatesEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test is Unix-only")
+	}
+	t.Setenv("RAY_TEST_PARENT_ONLY_VAR", "leaked_value")
+
+	tmpDir := t.TempDir()
+	// Non-nil empty map must produce an isolated environment (not inherit os.Environ()).
+	outIsolated, err := checkOutputCmd(context.Background(), []string{"sh", "-c", "printf '%s' \"$RAY_TEST_PARENT_ONLY_VAR\""}, tmpDir, map[string]string{}, newCmdIndexGen())
+	if err != nil {
+		t.Fatalf("checkOutputCmd (isolated) failed: %v", err)
+	}
+	if outIsolated != "" {
+		t.Errorf("expected empty env to isolate parent var, got %q", outIsolated)
+	}
+
+	// nil map must inherit os.Environ().
+	outInherited, err := checkOutputCmd(context.Background(), []string{"sh", "-c", "printf '%s' \"$RAY_TEST_PARENT_ONLY_VAR\""}, tmpDir, nil, newCmdIndexGen())
+	if err != nil {
+		t.Fatalf("checkOutputCmd (inherited) failed: %v", err)
+	}
+	if outInherited != "leaked_value" {
+		t.Errorf("expected nil env to inherit parent var, got %q", outInherited)
+	}
+}
+
+func TestGetPythonExecutable_PrefersConfiguredExecutable(t *testing.T) {
+	orig := PythonExecutable
+	defer func() { PythonExecutable = orig }()
+
+	PythonExecutable = "/custom/python3.11"
+	got, err := getPythonExecutable()
+	if err != nil {
+		t.Fatalf("getPythonExecutable failed: %v", err)
+	}
+	if got != "/custom/python3.11" {
+		t.Errorf("getPythonExecutable() = %q, want /custom/python3.11", got)
 	}
 }

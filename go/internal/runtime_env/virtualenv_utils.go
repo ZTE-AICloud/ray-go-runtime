@@ -73,8 +73,15 @@ func getVirtualenvActivateCommand(targetDir string) []string {
 	return []string{"source", filepath.Join(virtualenvPath, "bin/activate"), "1>&2", "&&"}
 }
 
-// getPythonExecutable returns the path of the Python executable.
+// getPythonExecutable returns the path of the configured Python executable,
+// falling back to RAY_PYTHON_EXECUTABLE and then PATH lookup.
 func getPythonExecutable() (string, error) {
+	if p := strings.TrimSpace(PythonExecutable); p != "" {
+		return p, nil
+	}
+	if p := strings.TrimSpace(os.Getenv("RAY_PYTHON_EXECUTABLE")); p != "" {
+		return p, nil
+	}
 	executable, err := exec.LookPath("python3")
 	if err != nil {
 		executable, err = exec.LookPath("python")
@@ -223,7 +230,9 @@ func checkOutputCmd(ctx context.Context, cmd []string, cwd string, env map[strin
 	command.Dir = cwd
 
 	// Set the environment variables for the command.
-	if len(env) > 0 {
+	// Inherit os.Environ() only when env == nil; a non-nil empty map yields an
+	// explicit empty []string{} so callers can isolate the subprocess env.
+	if env != nil {
 		command.Env = make([]string, 0, len(env))
 		for k, v := range env {
 			command.Env = append(command.Env, k+"="+v)

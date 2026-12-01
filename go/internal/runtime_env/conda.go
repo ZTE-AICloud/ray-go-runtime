@@ -90,8 +90,8 @@ func _resolveInstallFromSourceRayDependencies() ([]string, error) {
 	}
 
 	// Get install_requires and extras["default"].
-	installRequires, ok := setupSpec["install_requires"].([]string)
-	if !ok {
+	installRequires, err := toStringSlice(setupSpec["install_requires"])
+	if err != nil {
 		installRequires = []string{}
 	}
 
@@ -100,8 +100,8 @@ func _resolveInstallFromSourceRayDependencies() ([]string, error) {
 		extras = make(map[string]interface{})
 	}
 
-	defaultExtras, ok := extras["default"].([]string)
-	if !ok {
+	defaultExtras, err := toStringSlice(extras["default"])
+	if err != nil {
 		defaultExtras = []string{}
 	}
 
@@ -341,6 +341,10 @@ const WorkerProcessSetupHookEnvVar = "__RAY_WORKER_PROCESS_SETUP_HOOK_ENV_VAR"
 
 // ApplyWorkerProcessSetupHook validates worker_process_setup_hook in re and
 // records it in envCtx.EnvVars so the spawned worker can execute the hook.
+// When WorkerProcessSetupHookEnvVar is already populated in envCtx.EnvVars
+// (for example, "ray_runtime_env_func::<b64>" exported by the Python driver for
+// a callable hook), the existing value is preserved instead of being
+// overwritten with the bare function name in worker_process_setup_hook.
 func ApplyWorkerProcessSetupHook(re *RuntimeEnv, envCtx *RuntimeEnvContext) error {
 	if re == nil || envCtx == nil {
 		return nil
@@ -355,6 +359,9 @@ func ApplyWorkerProcessSetupHook(re *RuntimeEnv, envCtx *RuntimeEnvContext) erro
 	}
 	if envCtx.EnvVars == nil {
 		envCtx.EnvVars = make(map[string]string)
+	}
+	if existing, exists := envCtx.EnvVars[WorkerProcessSetupHookEnvVar]; exists && existing != "" {
+		return nil
 	}
 	envCtx.EnvVars[WorkerProcessSetupHookEnvVar] = hookStr
 	return nil
@@ -537,6 +544,7 @@ func _getCondaDictWithRayInserted(runtimeEnv *RuntimeEnv) (map[string]interface{
 type CondaPlugin struct {
 	resourcesDir                 string
 	installsAndDeletionsFileLock string
+	installsAndDeletionsMu       sync.Mutex
 	validatedNamedCondaEnv       map[string]bool
 	validatedNamedCondaEnvMutex  sync.RWMutex
 }
@@ -603,10 +611,17 @@ func (p *CondaPlugin) DeleteURI(uri string) int64 {
 		return 0
 	}
 
-	// Use a file lock for concurrency safety.
-	var fileLock sync.Mutex
-	fileLock.Lock()
-	defer fileLock.Unlock()
+	// Serialize conda installs and deletions in-process and across processes.
+	p.installsAndDeletionsMu.Lock()
+	defer p.installsAndDeletionsMu.Unlock()
+	if p.installsAndDeletionsFileLock != "" {
+		fileLock := common.NewAsyncFileLock(p.installsAndDeletionsFileLock)
+		if err := fileLock.Acquire(context.Background()); err != nil {
+			log.Log.Error(err, "Failed to acquire conda file lock for deletion", "lock", p.installsAndDeletionsFileLock)
+			return 0
+		}
+		defer fileLock.Release()
+	}
 
 	successful, err := deleteCondaEnv(context.Background(), condaEnvPath, log.Log)
 	if err != nil || !successful {
@@ -703,26 +718,38 @@ func (p *CondaPlugin) createInternal(ctx context.Context, uri string, runtimeEnv
 
 	log.Log.Info(fmt.Sprintf("Setting up conda environment with %v", RedactRuntimeEnv(runtimeEnv)))
 
-	// Use a file lock for concurrency safety.
-	var fileLock sync.Mutex
-	fileLock.Lock()
-	defer fileLock.Unlock()
+	// Serialize conda installs and deletions in-process and across processes.
+	p.installsAndDeletionsMu.Lock()
+	defer p.installsAndDeletionsMu.Unlock()
+	if p.installsAndDeletionsFileLock != "" {
+		fileLock := common.NewAsyncFileLock(p.installsAndDeletionsFileLock)
+		if err := fileLock.Acquire(ctx); err != nil {
+			return createResult{size: 0, err: fmt.Errorf("failed to acquire conda file lock: %w", err)}
+		}
+		defer fileLock.Release()
+	}
 
-	// Create a temporary conda YAML file.
-	condaYamlFile := filepath.Join(p.resourcesDir, "environment.yml")
-
-	// Write the conda dict to the YAML file.
+	// Write the conda dict to a unique temporary YAML file.
 	yamlData, err := yaml.Marshal(condaDict)
 	if err != nil {
 		return createResult{size: 0, err: fmt.Errorf("failed to marshal conda dict to YAML: %w", err)}
 	}
 
-	if err := os.WriteFile(condaYamlFile, yamlData, 0644); err != nil {
-		return createResult{size: 0, err: fmt.Errorf("failed to write conda YAML file: %w", err)}
+	tmpYaml, err := os.CreateTemp(p.resourcesDir, "environment-*.yml")
+	if err != nil {
+		return createResult{size: 0, err: fmt.Errorf("failed to create temporary conda YAML file: %w", err)}
 	}
-
+	condaYamlFile := tmpYaml.Name()
 	// Make sure the temporary file is removed when the function returns.
 	defer os.Remove(condaYamlFile)
+
+	if _, err := tmpYaml.Write(yamlData); err != nil {
+		tmpYaml.Close()
+		return createResult{size: 0, err: fmt.Errorf("failed to write conda YAML file: %w", err)}
+	}
+	if err := tmpYaml.Close(); err != nil {
+		return createResult{size: 0, err: fmt.Errorf("failed to close conda YAML file: %w", err)}
+	}
 
 	// Create the conda env.
 	if err := createCondaEnvIfNeeded(ctx, condaYamlFile, condaEnvName, log.Log); err != nil {

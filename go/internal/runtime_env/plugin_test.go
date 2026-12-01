@@ -251,9 +251,10 @@ func TestCreateURICacheForPlugin(t *testing.T) {
 		t.Errorf("Expected default cache size %d, got %d", DefaultMaxURICacheSizeBytes, cache.maxTotalSizeBytes)
 	}
 
-	// Test setting the cache size via the environment variable.
-	os.Setenv("RAY_RUNTIME_ENV_CacheTestPlugin_CACHE_SIZE_GB", "5")
-	defer os.Unsetenv("RAY_RUNTIME_ENV_CacheTestPlugin_CACHE_SIZE_GB")
+	// Test setting the cache size via the uppercase environment variable
+	// (matching Python plugin.py).
+	os.Setenv("RAY_RUNTIME_ENV_CACHETESTPLUGIN_CACHE_SIZE_GB", "5")
+	defer os.Unsetenv("RAY_RUNTIME_ENV_CACHETESTPLUGIN_CACHE_SIZE_GB")
 
 	cache2 := manager.CreateURICacheForPlugin(plugin)
 	expectedSize := int64(5 * 1024 * 1024 * 1024)
@@ -263,10 +264,30 @@ func TestCreateURICacheForPlugin(t *testing.T) {
 
 	// Test an invalid environment variable value (should fall back to the
 	// default).
-	os.Setenv("RAY_RUNTIME_ENV_CacheTestPlugin_CACHE_SIZE_GB", "invalid")
+	os.Setenv("RAY_RUNTIME_ENV_CACHETESTPLUGIN_CACHE_SIZE_GB", "invalid")
 	cache3 := manager.CreateURICacheForPlugin(plugin)
 	if cache3.maxTotalSizeBytes != DefaultMaxURICacheSizeBytes {
 		t.Errorf("Expected default cache size for invalid env var, got %d", cache3.maxTotalSizeBytes)
+	}
+
+	// Verify lowercase plugin name (e.g. "pip") maps to uppercase env var.
+	os.Setenv("RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB", "2")
+	defer os.Unsetenv("RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB")
+	pipPlugin := newMockPlugin("pip", 10)
+	pipCache := manager.CreateURICacheForPlugin(pipPlugin)
+	expectedPipSize := int64(2 * 1024 * 1024 * 1024)
+	if pipCache.maxTotalSizeBytes != expectedPipSize {
+		t.Errorf("Expected pip cache size %d, got %d", expectedPipSize, pipCache.maxTotalSizeBytes)
+	}
+}
+
+func TestResolvePluginPython_PrefersConfiguredExecutable(t *testing.T) {
+	orig := PythonExecutable
+	defer func() { PythonExecutable = orig }()
+
+	PythonExecutable = "/custom/venv/bin/python3.11"
+	if got := resolvePluginPython(); got != "/custom/venv/bin/python3.11" {
+		t.Errorf("expected configured PythonExecutable, got %q", got)
 	}
 }
 

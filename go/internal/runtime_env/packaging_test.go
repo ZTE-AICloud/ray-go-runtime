@@ -992,11 +992,97 @@ func TestInstallWheelPackage_CleanupOnFailure(t *testing.T) {
 	}
 
 	targetDir := filepath.Join(tmpDir, "target")
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		t.Fatal(err)
+	}
 
-	// The installation fails because the wheel file is invalid.
+	// Use a fake python executable that always fails pip install so this test is
+	// fast, deterministic, and independent of host pip availability.
+	fakePy := filepath.Join(tmpDir, "fake_python.sh")
+	if err := os.WriteFile(fakePy, []byte("#!/bin/sh\necho 'invalid wheel' 1>&2\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	origPy := PythonExecutable
+	PythonExecutable = fakePy
+	defer func() { PythonExecutable = origPy }()
+
 	err := InstallWheelPackage(context.Background(), wheelPath, targetDir)
 	if err == nil {
-		t.Log("Note: InstallWheelPackage may succeed if pip is not actually called")
+		t.Fatal("expected InstallWheelPackage to return an error when pip install fails")
+	}
+	if !strings.Contains(err.Error(), "invalid wheel") {
+		t.Errorf("expected pip error output in returned error, got: %v", err)
+	}
+	if _, statErr := os.Stat(wheelPath); !os.IsNotExist(statErr) {
+		t.Errorf("expected wheel file %s to be deleted after install attempt", wheelPath)
+	}
+	if _, statErr := os.Stat(targetDir); !os.IsNotExist(statErr) {
+		t.Errorf("expected targetDir %s to be cleaned up on failure", targetDir)
+	}
+}
+
+func TestInstallWheelPackage_SuccessAndCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test is Unix-only")
+	}
+	tmpDir := t.TempDir()
+	wheelPath := filepath.Join(tmpDir, "pkg-1.0.0-py3-none-any.whl")
+	if err := os.WriteFile(wheelPath, []byte("wheel bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := filepath.Join(tmpDir, "target")
+	argsLog := filepath.Join(tmpDir, "args.txt")
+
+	fakePy := filepath.Join(tmpDir, "fake_python.sh")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nmkdir -p %q\ntouch %q\n", argsLog, targetDir, filepath.Join(targetDir, "installed.py"))
+	if err := os.WriteFile(fakePy, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	origPy := PythonExecutable
+	PythonExecutable = fakePy
+	defer func() { PythonExecutable = origPy }()
+
+	if err := InstallWheelPackage(context.Background(), wheelPath, targetDir); err != nil {
+		t.Fatalf("InstallWheelPackage failed: %v", err)
+	}
+	if _, err := os.Stat(wheelPath); !os.IsNotExist(err) {
+		t.Errorf("expected wheel file to be removed after install")
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "installed.py")); err != nil {
+		t.Errorf("expected installed file in targetDir: %v", err)
+	}
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("failed to read args log: %v", err)
+	}
+	if !strings.Contains(string(rawArgs), "--target="+targetDir) {
+		t.Errorf("expected --target=%s in pip args, got: %s", targetDir, string(rawArgs))
+	}
+}
+
+func TestDownloadAndUnpackPackage_OverwriteFalseReusesExistingDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	pkgURI := "gcs://existing_pkg.zip"
+	localDir := GetLocalDirFromURI(pkgURI, tmpDir)
+	if err := os.MkdirAll(localDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(localDir, "keep.txt")
+	if err := os.WriteFile(marker, []byte("cached"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// With overwrite=false, existing directory must be reused without error or GCS call.
+	gotDir, err := DownloadAndUnpackPackage(context.Background(), pkgURI, tmpDir, nil, false)
+	if err != nil {
+		t.Fatalf("expected overwrite=false to reuse existing dir, got error: %v", err)
+	}
+	if gotDir != localDir {
+		t.Errorf("got dir %q, want %q", gotDir, localDir)
+	}
+	content, err := os.ReadFile(marker)
+	if err != nil || string(content) != "cached" {
+		t.Errorf("expected existing directory contents preserved, got %q, err=%v", string(content), err)
 	}
 }
 

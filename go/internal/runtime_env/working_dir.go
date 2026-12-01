@@ -23,6 +23,8 @@ import (
 	"runtime"
 	"strings"
 
+	"al.essio.dev/pkg/shellescape"
+
 	"github.com/ray-project/ray/go/internal/common"
 	"github.com/ray-project/ray/go/pkg/gcs"
 	"github.com/ray-project/ray/go/pkg/log"
@@ -31,6 +33,30 @@ import (
 // Note: directory size calculation has been extracted to common.DirSizeBytes().
 
 const RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR = "RAY_RUNTIME_ENV_CREATE_WORKING_DIR"
+
+type createWorkingDirContextKey struct{}
+
+// WithCreateWorkingDir returns a derived context carrying the local working
+// directory path for downstream plugins (e.g. pip/uv/conda) without mutating
+// process-global environment variables.
+func WithCreateWorkingDir(ctx context.Context, localDir string) context.Context {
+	if localDir == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, createWorkingDirContextKey{}, filepath.ToSlash(localDir))
+}
+
+// CreateWorkingDirFromContext returns the working directory attached to ctx via
+// WithCreateWorkingDir, falling back to the RAY_RUNTIME_ENV_CREATE_WORKING_DIR
+// environment variable when none is present in ctx.
+func CreateWorkingDirFromContext(ctx context.Context) (string, bool) {
+	if ctx != nil {
+		if v, ok := ctx.Value(createWorkingDirContextKey{}).(string); ok && v != "" {
+			return v, true
+		}
+	}
+	return os.LookupEnv(RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR)
+}
 
 // WorkingDirEnvScope is a scope handle for the working directory environment
 // variable. It manages setting and restoring the environment variable.
@@ -293,8 +319,8 @@ func (p *WorkingDirPlugin) ModifyContext(
 		// Windows: cd /d <dir> && (/d switches the drive)
 		context.CommandPrefix = append(context.CommandPrefix, "cd", "/d", localDir, "&&")
 	} else {
-		// Unix/Linux/macOS: cd <dir> &&
-		context.CommandPrefix = append(context.CommandPrefix, "cd", localDir, "&&")
+		// Unix/Linux/macOS: cd <quoted-dir> &&
+		context.CommandPrefix = append(context.CommandPrefix, "cd", shellescape.Quote(localDir), "&&")
 	}
 
 	// Set PYTHONPATH.
@@ -329,6 +355,27 @@ func (p *WorkingDirPlugin) DeleteURI(uri string) int64 {
 	}
 
 	return size
+}
+
+// WithWorkingDirContext validates the local working directory for uri and
+// returns a context carrying RAY_RUNTIME_ENV_CREATE_WORKING_DIR for downstream
+// plugin subprocesses, avoiding concurrent mutations of process-global env vars.
+func (p *WorkingDirPlugin) WithWorkingDirContext(ctx context.Context, uri string) (context.Context, error) {
+	if uri == "" {
+		return ctx, nil
+	}
+
+	localDir := GetLocalDirFromURI(uri, p.resourcesDir)
+
+	info, err := os.Stat(localDir)
+	if err != nil {
+		return nil, fmt.Errorf("local directory %s for URI %s does not exist: %w", localDir, uri, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("local path %s for URI %s is not a directory", localDir, uri)
+	}
+
+	return WithCreateWorkingDir(ctx, localDir), nil
 }
 
 // SetupWorkingDirEnv sets the working directory environment variable.

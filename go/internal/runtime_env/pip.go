@@ -239,6 +239,9 @@ func (p *PipProcessor) Run(ctx context.Context) error {
 	}
 
 	// Wrap all of the logic so cleanup happens uniformly on failure.
+	if wd, ok := CreateWorkingDirFromContext(ctx); ok {
+		p.pipEnv[RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR] = wd
+	}
 	err := p.runWithCleanup(ctx, path, pipPackages, execCwd)
 	if err != nil {
 		log.Log.V(1).Info("Delete incomplete virtualenv", "path", path)
@@ -258,37 +261,35 @@ func (p *PipProcessor) runWithCleanup(ctx context.Context, path string, pipPacka
 
 	python := getVirtualenvPython(path)
 
-	// Check whether ray gets overridden.
-	if err := checkRay(ctx, python, execCwd); err != nil {
-		return err
-	}
+	// Check before and after installation that Ray is not overwritten.
+	return withCheckRay(ctx, python, execCwd, func() error {
+		// Ensure the pip version.
+		pipVersionRaw, _ := p.pipConfig["pip_version"]
+		var pipVersion *string
+		if pipVersionStr, ok := pipVersionRaw.(string); ok && pipVersionStr != "" {
+			pipVersion = &pipVersionStr
+		}
+		if err := p.ensurePipVersion(ctx, path, pipVersion, execCwd, p.pipEnv); err != nil {
+			return err
+		}
 
-	// Ensure the pip version.
-	pipVersionRaw, _ := p.pipConfig["pip_version"]
-	var pipVersion *string
-	if pipVersionStr, ok := pipVersionRaw.(string); ok && pipVersionStr != "" {
-		pipVersion = &pipVersionStr
-	}
-	if err := p.ensurePipVersion(ctx, path, pipVersion, execCwd, p.pipEnv); err != nil {
-		return err
-	}
+		// Install the pip packages.
+		if err := p.installPipPackages(ctx, path, pipPackages, execCwd, p.pipEnv); err != nil {
+			return err
+		}
 
-	// Install the pip packages.
-	if err := p.installPipPackages(ctx, path, pipPackages, execCwd, p.pipEnv); err != nil {
-		return err
-	}
+		// Check the Python environment for conflicts.
+		pipCheckRaw, _ := p.pipConfig["pip_check"]
+		pipCheck := false
+		if pc, ok := pipCheckRaw.(bool); ok {
+			pipCheck = pc
+		}
+		if err := p.pipCheck(ctx, path, pipCheck, execCwd, p.pipEnv); err != nil {
+			return err
+		}
 
-	// Check the Python environment for conflicts.
-	pipCheckRaw, _ := p.pipConfig["pip_check"]
-	pipCheck := false
-	if pc, ok := pipCheckRaw.(bool); ok {
-		pipCheck = pc
-	}
-	if err := p.pipCheck(ctx, path, pipCheck, execCwd, p.pipEnv); err != nil {
-		return err
-	}
-
-	return nil
+		return nil
+	})
 }
 
 // PipPlugin is the pip plugin.
@@ -406,13 +407,13 @@ func (p *PipPlugin) Create(ctx context.Context, uri string, runtimeEnv *RuntimeE
 
 	targetDir := p.getPathFromHash(hashVal)
 
-	createForHash := func() (int64, error) {
+	createForHash := func(runCtx context.Context) (int64, error) {
 		processor, err := NewPipProcessor(targetDir, runtimeEnv)
 		if err != nil {
 			return 0, err
 		}
 
-		if err := processor.Run(ctx); err != nil {
+		if err := processor.Run(runCtx); err != nil {
 			return 0, err
 		}
 
@@ -443,16 +444,13 @@ func (p *PipPlugin) Create(ctx context.Context, uri string, runtimeEnv *RuntimeE
 		return sizeBytes, nil
 	}
 
-	// Create a context used for cancellation.
-	createCtx, cancelFunc := context.WithCancel(context.Background())
+	// Create a child context so either parent cancellation or DeleteURI can
+	// cancel the in-flight installation without leaking the context.
+	createCtx, cancelFunc := context.WithCancel(ctx)
+	defer cancelFunc()
 	p.creatingTaskMu.Lock()
 	p.creatingTask[hashVal] = cancelFunc
 	p.creatingTaskMu.Unlock()
-
-	// Use createCtx in place of ctx (note: the parameter ctx cannot be
-	// reassigned here because Go passes arguments by value).
-	// The closure must reference createCtx instead.
-	_ = createCtx // avoid an unused-variable error
 
 	defer func() {
 		p.creatingTaskMu.Lock()
@@ -460,7 +458,7 @@ func (p *PipPlugin) Create(ctx context.Context, uri string, runtimeEnv *RuntimeE
 		p.creatingTaskMu.Unlock()
 	}()
 
-	sizeBytes, err = createForHash()
+	sizeBytes, err = createForHash(createCtx)
 	if err != nil {
 		return 0, err
 	}

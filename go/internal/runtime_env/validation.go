@@ -222,6 +222,9 @@ func parseAndValidateConda(conda any) (any, error) {
 	case map[string]string:
 		return v, nil
 
+	case map[string]interface{}:
+		return v, nil
+
 	default:
 		return nil, fmt.Errorf("runtime_env['conda'] must be of type string or map, got %T", conda)
 	}

@@ -97,9 +97,9 @@ func pullImageAndGetWorkerPathShared(ctx context.Context, imageURI string) (stri
 		}
 	}()
 
-	// Use safe permissions (owner read/write/execute).
-	// The :Z suffix already lets Podman handle the SELinux context, so no world-readable 0777 is needed.
-	if err := os.Chmod(tmpDir, 0750); err != nil {
+	// Use 0777 permissions (matching Python image_uri.py) so container users
+	// inside rootless podman can write /shared/worker_path.txt.
+	if err := os.Chmod(tmpDir, 0777); err != nil {
 		return "", fmt.Errorf("failed to chmod temp dir: %w", err)
 	}
 
@@ -215,12 +215,38 @@ func collectRayEnvVars() []string {
 type baseContainerPlugin struct {
 	// rayTmpDir is the Ray temporary directory.
 	rayTmpDir string
-	// workerPath is the worker path inside the container (obtained after pulling the image).
-	workerPath string
+	// workerPathsMu guards workerPaths.
+	workerPathsMu sync.RWMutex
+	// workerPaths maps each imageURI to its inferred worker path inside the container.
+	workerPaths map[string]string
 	// name is the plugin name.
 	name string
 	// priority is the plugin priority.
 	priority int
+}
+
+func (p *baseContainerPlugin) setWorkerPath(imageURI, workerPath string) {
+	p.workerPathsMu.Lock()
+	defer p.workerPathsMu.Unlock()
+	if p.workerPaths == nil {
+		p.workerPaths = make(map[string]string)
+	}
+	p.workerPaths[imageURI] = workerPath
+}
+
+func (p *baseContainerPlugin) getWorkerPath(imageURI string) string {
+	p.workerPathsMu.RLock()
+	defer p.workerPathsMu.RUnlock()
+	if p.workerPaths == nil {
+		return ""
+	}
+	return p.workerPaths[imageURI]
+}
+
+func (p *baseContainerPlugin) deleteWorkerPath(imageURI string) {
+	p.workerPathsMu.Lock()
+	defer p.workerPathsMu.Unlock()
+	delete(p.workerPaths, imageURI)
 }
 
 // Name returns the plugin name.
@@ -241,6 +267,14 @@ func (p *baseContainerPlugin) GetURIs(runtimeEnv *RuntimeEnv, fieldName string) 
 	}
 
 	switch config := containerVal.(type) {
+	case *ContainerConfig:
+		if config != nil && config.Image != "" {
+			return []string{config.Image}
+		}
+	case ContainerConfig:
+		if config.Image != "" {
+			return []string{config.Image}
+		}
 	case map[string]interface{}:
 		if imageVal, ok := config["image"]; ok {
 			if imageURI, ok := imageVal.(string); ok && imageURI != "" {
@@ -271,7 +305,7 @@ func (p *baseContainerPlugin) Create(
 		return 0, fmt.Errorf("failed to pull container image %s: %w", uri, err)
 	}
 
-	p.workerPath = workerPath
+	p.setWorkerPath(uri, workerPath)
 	log.Log.Info("Inferred worker path in container", "uri", uri, "worker_path", workerPath)
 
 	// The image size cannot be determined cheaply, so return 0.
@@ -295,7 +329,7 @@ func (p *baseContainerPlugin) ModifyContextWithConfig(
 
 	workerPath := config.WorkerPath
 	if workerPath == "" {
-		workerPath = p.workerPath
+		workerPath = p.getWorkerPath(imageURI)
 	}
 
 	modifyConfig := ModifyContextConfig{
@@ -310,11 +344,11 @@ func (p *baseContainerPlugin) ModifyContextWithConfig(
 }
 
 func (p *baseContainerPlugin) DeleteURI(uri string) int64 {
-
 	log.Log.Info("Cleaning up container plugin resources", "uri", uri)
-
-	globalTempDirManager.cleanupAll()
-
+	// Remove only the cached worker path for this URI; do not call
+	// globalTempDirManager.cleanupAll() because concurrent Create() calls
+	// own and defer-cleanup their own probe temp directories.
+	p.deleteWorkerPath(uri)
 	return 0
 }
 
@@ -357,19 +391,13 @@ func (p *ImageURIPlugin) ModifyContext(
 }
 
 // NewImageURIPlugin creates a new ImageURIPlugin.
-func NewImageURIPlugin(resourcesDir string) (*ImageURIPlugin, error) {
-	// Create the dedicated image cache directory through the shared resources-dir mechanism.
-	imageURIResourcesDir, err := createResourcesSubdir(resourcesDir, "image_uri_files")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create image URI resources directory: %w", err)
-	}
-
+func NewImageURIPlugin(tempDir string) (*ImageURIPlugin, error) {
 	return &ImageURIPlugin{
 		baseContainerPlugin: baseContainerPlugin{
-			rayTmpDir:  imageURIResourcesDir,
-			name:       FieldImageURI,
-			priority:   10,
-			workerPath: "",
+			rayTmpDir:   tempDir,
+			name:        FieldImageURI,
+			priority:    10,
+			workerPaths: make(map[string]string),
 		},
 	}, nil
 }
@@ -387,45 +415,53 @@ func (p *ContainerPlugin) Validate(runtimeEnv *RuntimeEnv) error {
 		return nil // No container field, nothing to validate.
 	}
 
-	// container must be an object/map.
-	containerConfig, ok := containerVal.(map[string]interface{})
-	if !ok {
+	switch containerConfig := containerVal.(type) {
+	case *ContainerConfig:
+		if containerConfig == nil || containerConfig.Image == "" {
+			return fmt.Errorf("container.image is required")
+		}
+		return nil
+	case ContainerConfig:
+		if containerConfig.Image == "" {
+			return fmt.Errorf("container.image is required")
+		}
+		return nil
+	case map[string]interface{}:
+		// image is required and must be a string.
+		imageVal, ok := containerConfig["image"]
+		if !ok || imageVal == nil {
+			return fmt.Errorf("container.image is required")
+		}
+		if _, ok := imageVal.(string); !ok {
+			return fmt.Errorf("container.image must be a string, got %T", imageVal)
+		}
+
+		// worker_path, when present, must be a string.
+		if workerPathVal, ok := containerConfig["worker_path"]; ok && workerPathVal != nil {
+			if _, ok := workerPathVal.(string); !ok {
+				return fmt.Errorf("container.worker_path must be a string, got %T", workerPathVal)
+			}
+		}
+
+		// run_options, when present, must be an array.
+		if runOptionsVal, ok := containerConfig["run_options"]; ok && runOptionsVal != nil {
+			switch options := runOptionsVal.(type) {
+			case []interface{}:
+				for i, opt := range options {
+					if _, ok := opt.(string); !ok {
+						return fmt.Errorf("container.run_options[%d] must be a string, got %T", i, opt)
+					}
+				}
+			case []string:
+				// Valid.
+			default:
+				return fmt.Errorf("container.run_options must be an array of strings, got %T", runOptionsVal)
+			}
+		}
+		return nil
+	default:
 		return fmt.Errorf("container must be an object, got %T", containerVal)
 	}
-
-	// image is required and must be a string.
-	imageVal, ok := containerConfig["image"]
-	if !ok || imageVal == nil {
-		return fmt.Errorf("container.image is required")
-	}
-	if _, ok := imageVal.(string); !ok {
-		return fmt.Errorf("container.image must be a string, got %T", imageVal)
-	}
-
-	// worker_path, when present, must be a string.
-	if workerPathVal, ok := containerConfig["worker_path"]; ok && workerPathVal != nil {
-		if _, ok := workerPathVal.(string); !ok {
-			return fmt.Errorf("container.worker_path must be a string, got %T", workerPathVal)
-		}
-	}
-
-	// run_options, when present, must be an array.
-	if runOptionsVal, ok := containerConfig["run_options"]; ok && runOptionsVal != nil {
-		switch options := runOptionsVal.(type) {
-		case []interface{}:
-			for i, opt := range options {
-				if _, ok := opt.(string); !ok {
-					return fmt.Errorf("container.run_options[%d] must be a string, got %T", i, opt)
-				}
-			}
-		case []string:
-			// Valid.
-		default:
-			return fmt.Errorf("container.run_options must be an array of strings, got %T", runOptionsVal)
-		}
-	}
-
-	return nil
 }
 
 // GetURIs returns the container image URIs.
@@ -458,31 +494,43 @@ func (p *ContainerPlugin) ModifyContext(
 		return nil
 	}
 
-	containerConfig, ok := containerVal.(map[string]interface{})
-	if !ok {
-		return fmt.Errorf("invalid container config type")
-	}
-
 	config := ContainerConfig{}
-
-	if workerPathVal, ok := containerConfig["worker_path"]; ok && workerPathVal != nil {
-		if wp, ok := workerPathVal.(string); ok {
-			log.Log.Info("Using custom worker_path from container config", "worker_path", wp)
-			config.WorkerPath = wp
+	switch containerConfig := containerVal.(type) {
+	case *ContainerConfig:
+		if containerConfig == nil {
+			return nil
 		}
-	}
-
-	if runOptionsVal, ok := containerConfig["run_options"]; ok && runOptionsVal != nil {
-		switch opts := runOptionsVal.(type) {
-		case []interface{}:
-			for _, opt := range opts {
-				if str, ok := opt.(string); ok {
-					config.RunOptions = append(config.RunOptions, str)
-				}
+		config = *containerConfig
+		if config.WorkerPath != "" {
+			log.Log.Info("Using custom worker_path from container config", "worker_path", config.WorkerPath)
+		}
+	case ContainerConfig:
+		config = containerConfig
+		if config.WorkerPath != "" {
+			log.Log.Info("Using custom worker_path from container config", "worker_path", config.WorkerPath)
+		}
+	case map[string]interface{}:
+		if workerPathVal, ok := containerConfig["worker_path"]; ok && workerPathVal != nil {
+			if wp, ok := workerPathVal.(string); ok {
+				log.Log.Info("Using custom worker_path from container config", "worker_path", wp)
+				config.WorkerPath = wp
 			}
-		case []string:
-			config.RunOptions = opts
 		}
+
+		if runOptionsVal, ok := containerConfig["run_options"]; ok && runOptionsVal != nil {
+			switch opts := runOptionsVal.(type) {
+			case []interface{}:
+				for _, opt := range opts {
+					if str, ok := opt.(string); ok {
+						config.RunOptions = append(config.RunOptions, str)
+					}
+				}
+			case []string:
+				config.RunOptions = opts
+			}
+		}
+	default:
+		return fmt.Errorf("invalid container config type: %T", containerVal)
 	}
 
 	return p.baseContainerPlugin.ModifyContextWithConfig(uris, runtimeEnv, context, config, FieldContainer)
@@ -497,10 +545,10 @@ func (p *ContainerPlugin) DeleteURI(uri string) int64 {
 func NewContainerPlugin(rayTmpDir string) (*ContainerPlugin, error) {
 	return &ContainerPlugin{
 		baseContainerPlugin: baseContainerPlugin{
-			rayTmpDir:  rayTmpDir,
-			name:       FieldContainer,
-			priority:   RayRuntimeEnvPluginDefaultPriority,
-			workerPath: "",
+			rayTmpDir:   rayTmpDir,
+			name:        FieldContainer,
+			priority:    RayRuntimeEnvPluginDefaultPriority,
+			workerPaths: make(map[string]string),
 		},
 	}, nil
 }
