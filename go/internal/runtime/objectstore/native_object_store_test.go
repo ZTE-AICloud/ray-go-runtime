@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/ray-project/ray/go/pkg/ids"
 	"github.com/ray-project/ray/go/pkg/runtime/object"
@@ -75,6 +76,29 @@ func TestNativeWait_EmptyInput(t *testing.T) {
 	result, err := store.nativeWait(nil, 0, 1000, false)
 	require.NoError(t, err)
 	assert.Empty(t, result)
+}
+
+func TestDecodeWaitResult_FailureReturnsError(t *testing.T) {
+	// CgoErrorHandler returns a zero CWaitResult{nil, 0} on C++ exception.
+	// For a non-empty wait request this must surface as an error instead of
+	// an empty ready slice.
+	result, err := decodeWaitResult(nil, 0, 2)
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.Contains(t, err.Error(), "CObjectStore_Wait failed")
+
+	// Mismatched result count must also fail.
+	flags := []bool{true}
+	result, err = decodeWaitResult(unsafe.Pointer(&flags[0]), 1, 2)
+	require.Error(t, err)
+	assert.Nil(t, result)
+}
+
+func TestDecodeWaitResult_ValidFlags(t *testing.T) {
+	flags := []bool{true, false, true}
+	result, err := decodeWaitResult(unsafe.Pointer(&flags[0]), len(flags), len(flags))
+	require.NoError(t, err)
+	assert.Equal(t, []bool{true, false, true}, result)
 }
 
 func TestNativeDelete_EmptyInput(t *testing.T) {

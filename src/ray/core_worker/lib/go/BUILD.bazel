@@ -410,6 +410,8 @@ ray_cc_test(
     tags = ["team:core"],
     deps = [
         ":native_object_store_bridge",
+        ":object_store_ops",
+        ":object_store_provider",
         "//src/ray/core_worker:core_worker_lib",
     ],
 )

@@ -50,12 +50,21 @@ IObjectStoreProvider &ObjectStoreOperations::GetCoreWorkerProvider() {
   return *g_core_worker_provider;
 }
 
+void ObjectStoreOperations::CheckStatusOrThrow(const char *op_name,
+                                               const ray::Status &status) {
+  if (!status.ok()) {
+    throw std::runtime_error(std::string(op_name) + " failed: " + status.ToString());
+  }
+}
+
 ray::ObjectID ObjectStoreOperations::Put(const std::shared_ptr<ray::RayObject> &object) {
   auto &core_worker = GetCoreWorker();
 
   ray::ObjectID object_id;
   std::vector<ray::ObjectID> contained_object_ids;
-  RAY_CHECK_OK(core_worker.Put(*object, contained_object_ids, &object_id));
+  // Surface recoverable failures (e.g. Status::ObjectStoreFull) to the caller
+  // instead of aborting the process.
+  CheckStatusOrThrow("Put", core_worker.Put(*object, contained_object_ids, &object_id));
 
   return object_id;
 }
@@ -106,9 +115,7 @@ void ObjectStoreOperations::CreateOwned(const std::shared_ptr<ray::Buffer> &meta
       object_id,
       data,
       /*inline_small_object=*/true);
-  if (!status.ok()) {
-    throw std::runtime_error("CreateOwned failed: " + status.ToString());
-  }
+  CheckStatusOrThrow("CreateOwned", status);
 }
 
 void ObjectStoreOperations::CreateExisting(const std::shared_ptr<ray::Buffer> &metadata,
@@ -169,17 +176,18 @@ void ObjectStoreOperations::SealOwned(const ray::ObjectID &object_id,
   // Pin the sealed object, matching the PutWithID path and the Java bridge:
   // without the pin, a freshly written object has no raylet pin and can be
   // evicted under memory pressure with no lineage to reconstruct it from.
-  RAY_CHECK_OK(core_worker.SealOwned(object_id, /*pin_object=*/true));
+  CheckStatusOrThrow("SealOwned", core_worker.SealOwned(object_id, /*pin_object=*/true));
 }
 
 void ObjectStoreOperations::SealExisting(
     const ray::ObjectID &object_id, std::unique_ptr<ray::rpc::Address> owner_address) {
   auto &core_worker = GetCoreWorker();
   // Pin, matching SealOwned / PutWithID / the Java bridge (see SealOwned).
-  RAY_CHECK_OK(core_worker.SealExisting(object_id,
-                                        /*pin_object=*/true,
-                                        ray::ObjectID::Nil(),
-                                        std::move(owner_address)));
+  CheckStatusOrThrow("SealExisting",
+                     core_worker.SealExisting(object_id,
+                                              /*pin_object=*/true,
+                                              ray::ObjectID::Nil(),
+                                              std::move(owner_address)));
 }
 
 std::vector<std::shared_ptr<ray::RayObject>> ObjectStoreOperations::Get(
@@ -187,8 +195,10 @@ std::vector<std::shared_ptr<ray::RayObject>> ObjectStoreOperations::Get(
   auto &core_worker = GetCoreWorker();
 
   std::vector<std::shared_ptr<ray::RayObject>> objects;
+  // Surface recoverable errors such as Status::TimedOut to Go callers instead
+  // of aborting the worker/driver process.
   auto status = core_worker.Get(ids, timeout_ms < 0 ? -1 : timeout_ms, objects);
-  RAY_CHECK_OK(status);
+  CheckStatusOrThrow("Get", status);
 
   return objects;
 }
@@ -200,7 +210,8 @@ std::vector<bool> ObjectStoreOperations::Wait(const std::vector<ray::ObjectID> &
   auto &core_worker = GetCoreWorker();
 
   std::vector<bool> ready;
-  RAY_CHECK_OK(
+  CheckStatusOrThrow(
+      "Wait",
       core_worker.Wait(ids,
                        num_objects <= 0 ? static_cast<int>(ids.size()) : num_objects,
                        timeout_ms < 0 ? -1 : timeout_ms,
@@ -213,7 +224,7 @@ std::vector<bool> ObjectStoreOperations::Wait(const std::vector<ray::ObjectID> &
 void ObjectStoreOperations::Delete(const std::vector<ray::ObjectID> &ids,
                                    bool local_only) {
   auto &core_worker = GetCoreWorker();
-  RAY_CHECK_OK(core_worker.Delete(ids, local_only));
+  CheckStatusOrThrow("Delete", core_worker.Delete(ids, local_only));
 }
 
 void ObjectStoreOperations::AddLocalReference(const ray::ObjectID &object_id) {
@@ -236,7 +247,8 @@ ray::rpc::Address ObjectStoreOperations::GetOwnerAddress(const ray::ObjectID &ob
   auto &core_worker = GetCoreWorker();
 
   ray::rpc::Address owner_address;
-  RAY_CHECK_OK(core_worker.GetOwnerAddress(object_id, &owner_address));
+  CheckStatusOrThrow("GetOwnerAddress",
+                     core_worker.GetOwnerAddress(object_id, &owner_address));
 
   return owner_address;
 }
@@ -246,7 +258,8 @@ std::string ObjectStoreOperations::GetOwnershipInfo(const ray::ObjectID &object_
 
   ray::rpc::Address owner_address;
   std::string serialized_metadata;
-  RAY_CHECK_OK(
+  CheckStatusOrThrow(
+      "GetOwnershipInfo",
       core_worker.GetOwnershipInfo(object_id, &owner_address, &serialized_metadata));
 
   return serialized_metadata;
