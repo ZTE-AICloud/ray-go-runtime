@@ -5,9 +5,9 @@ Reads /proc only; pure standard library so it can run inside the image.
 """
 
 import argparse
-import re
 import csv
 import os
+import re
 import sys
 import time
 

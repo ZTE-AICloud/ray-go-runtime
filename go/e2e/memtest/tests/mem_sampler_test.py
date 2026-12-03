@@ -597,19 +597,52 @@ class TestCpuSampling(unittest.TestCase):
             d = os.path.join(root, "88")
             os.makedirs(d)
             # fields after ')': state(0) ppid(1) ... utime(11)=150 stime(12)=50
-            fields = ["S", "1", "1", "1", "0", "-1", "0", "0", "0", "0", "0", "150", "50"]
-            _write(os.path.join(d, "stat"), "88 (ray (worker) 1) " + " ".join(fields) + "\n")
+            fields = [
+                "S",
+                "1",
+                "1",
+                "1",
+                "0",
+                "-1",
+                "0",
+                "0",
+                "0",
+                "0",
+                "0",
+                "150",
+                "50",
+            ]
+            _write(
+                os.path.join(d, "stat"),
+                "88 (ray (worker) 1) " + " ".join(fields) + "\n",
+            )
             self.assertEqual(read_cpu_ticks(88, root), 200)
 
     def test_compute_cpu_pct_delta(self):
         from mem_sampler import compute_cpu_pct
 
         prev = {}
-        r1 = [{"category": "dashboard_head", "pid": 10, "epoch_ms": 1000, "cpu_ticks": 100, "cpu_pct": None}]
+        r1 = [
+            {
+                "category": "dashboard_head",
+                "pid": 10,
+                "epoch_ms": 1000,
+                "cpu_ticks": 100,
+                "cpu_pct": None,
+            }
+        ]
         compute_cpu_pct(r1, prev, clk_tck=100)
         self.assertIsNone(r1[0]["cpu_pct"])
 
-        r2 = [{"category": "dashboard_head", "pid": 10, "epoch_ms": 2000, "cpu_ticks": 150, "cpu_pct": None}]
+        r2 = [
+            {
+                "category": "dashboard_head",
+                "pid": 10,
+                "epoch_ms": 2000,
+                "cpu_ticks": 150,
+                "cpu_pct": None,
+            }
+        ]
         compute_cpu_pct(r2, prev, clk_tck=100)
         self.assertEqual(r2[0]["cpu_pct"], 50.0)
 
