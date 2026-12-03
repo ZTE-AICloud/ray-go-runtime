@@ -20,9 +20,11 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 
+#include "ray/common/status.h"
 #include "ray/core_worker/lib/go/task_submitter_ops.h"
 
 namespace ray {
@@ -79,6 +81,42 @@ TEST(ParseResourcesDefaultCPUTest, ExplicitCPUZeroIsHonored) {
   EXPECT_EQ(resources.size(), 2);
   EXPECT_NEAR(resources["CPU"], 0.0, 0.001);
   EXPECT_NEAR(resources["memory"], 1073741824.0, 0.001);
+}
+
+TEST(ParseResourcesDefaultCPUTest, ParseResourcesFractionalPrecision) {
+  auto resources =
+      TaskSubmitterOperations::ParseResources("CPU:0.01,GPU:0.25,custom:1e-05");
+  EXPECT_EQ(resources.size(), 3);
+  EXPECT_DOUBLE_EQ(resources["CPU"], 0.01);
+  EXPECT_DOUBLE_EQ(resources["GPU"], 0.25);
+  EXPECT_DOUBLE_EQ(resources["custom"], 1e-05);
+}
+
+TEST(TaskSubmitterCheckStatusTest, OkDoesNotThrow) {
+  EXPECT_NO_THROW(
+      TaskSubmitterOperations::CheckStatusOrThrow("CreateActor", ray::Status::OK()));
+}
+
+TEST(TaskSubmitterCheckStatusTest, NonOkThrowsRuntimeErrorWithContext) {
+  try {
+    TaskSubmitterOperations::CheckStatusOrThrow(
+        "CreateActor", ray::Status::OutOfResource("no GPUs available"));
+    FAIL() << "Expected std::runtime_error";
+  } catch (const std::runtime_error &e) {
+    std::string msg(e.what());
+    EXPECT_NE(msg.find("CreateActor"), std::string::npos);
+    EXPECT_NE(msg.find("no GPUs available"), std::string::npos);
+  }
+
+  try {
+    TaskSubmitterOperations::CheckStatusOrThrow("SubmitActorTask",
+                                                ray::Status::NotFound("actor not found"));
+    FAIL() << "Expected std::runtime_error";
+  } catch (const std::runtime_error &e) {
+    std::string msg(e.what());
+    EXPECT_NE(msg.find("SubmitActorTask"), std::string::npos);
+    EXPECT_NE(msg.find("actor not found"), std::string::npos);
+  }
 }
 
 }  // namespace

@@ -145,6 +145,16 @@ class TaskSubmitterOperations {
   static ICoreWorkerProvider &GetCoreWorkerProvider();
 
   /**
+   * @brief Convert a non-OK Ray status from a task submission operation into a
+   * std::runtime_error instead of aborting the process.
+   *
+   * @param op_name Operation name included in the exception message
+   * @param status Ray status returned by CoreWorker
+   * @throws std::runtime_error when !status.ok()
+   */
+  static void CheckStatusOrThrow(const char *op_name, const ray::Status &status);
+
+  /**
    * @brief Submit a remote task
    *
    * @param language Language of the function

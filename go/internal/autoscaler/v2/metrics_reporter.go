@@ -33,13 +33,24 @@ func NewAutoscalerMetricsReporter(promMetrics *autoscaler.AutoscalerPrometheusMe
 	}, nil
 }
 
+// IncStoppedNodes increments the cumulative stopped_nodes counter by count.
+// Corresponds to Python AutoscalerMetricsReporter.inc_stopped_nodes; invoked
+// once per TERMINATED transition by CloudInstanceUpdater instead of re-adding
+// all historical TERMINATED records on every reconcile cycle.
+func (amr *AutoscalerMetricsReporter) IncStoppedNodes(count int) {
+	if amr == nil || amr.promMetrics == nil || count <= 0 {
+		return
+	}
+	amr.promMetrics.StoppedNodes.Add(float64(count))
+}
+
 // ReportInstances records the autoscaler instance status metrics to Prometheus.
 func (amr *AutoscalerMetricsReporter) ReportInstances(
 	instances []proto.Instance,
 	nodeTypeConfigs map[service.NodeType]im.NodeTypeConfig,
 ) error {
 	// Per-instance-type status counters:
-	// map[instance_type]map[string]int{"pending": count, "running": count, "terminating": count, "terminated": count}
+	// map[instance_type]map[string]int{"pending": count, "running": count, "terminating": count}
 	statusCountByType := make(map[service.NodeType]map[string]int)
 
 	// Initialize the status counters of every configured instance type to 0.
@@ -48,7 +59,6 @@ func (amr *AutoscalerMetricsReporter) ReportInstances(
 			"pending":     0, // Instances waiting to be started
 			"running":     0, // Running instances
 			"terminating": 0, // Instances being terminated (treated as recently failed)
-			"terminated":  0, // Terminated instances (cumulative)
 		}
 	}
 
@@ -63,7 +73,6 @@ func (amr *AutoscalerMetricsReporter) ReportInstances(
 				"pending":     0, // Number of instances waiting to be started
 				"running":     0, // Number of running instances
 				"terminating": 0, // Number of instances being terminated (treated as recently failed)
-				"terminated":  0, // Number of terminated instances (cumulative)
 			}
 		}
 
@@ -73,8 +82,6 @@ func (amr *AutoscalerMetricsReporter) ReportInstances(
 			statusCountByType[instance.InstanceType]["running"]++
 		} else if instance.Status == proto.Instance_TERMINATING {
 			statusCountByType[instance.InstanceType]["terminating"]++
-		} else if instance.Status == proto.Instance_TERMINATED {
-			statusCountByType[instance.InstanceType]["terminated"]++
 		}
 	}
 
@@ -97,9 +104,6 @@ func (amr *AutoscalerMetricsReporter) ReportInstances(
 			instanceType,
 			amr.promMetrics.SessionName,
 		).Set(float64(statusCount["terminating"]))
-
-		// Stopped nodes counter (accumulates the historical total).
-		amr.promMetrics.StoppedNodes.Add(float64(statusCount["terminated"]))
 	}
 	return nil
 }

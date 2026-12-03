@@ -73,8 +73,9 @@ func buildWriters(paths []string, opts *Options) []io.Writer {
 	return writers
 }
 
-func buildWriteSyncers(paths []string, opts *Options) []zapcore.WriteSyncer {
+func buildWriteSyncersWithClosers(paths []string, opts *Options) ([]zapcore.WriteSyncer, []io.Closer) {
 	syncers := make([]zapcore.WriteSyncer, 0, len(paths))
+	closers := make([]io.Closer, 0, len(paths))
 	for _, path := range paths {
 		if path == "" {
 			continue
@@ -85,16 +86,23 @@ func buildWriteSyncers(paths []string, opts *Options) []zapcore.WriteSyncer {
 		case StderrMarker:
 			syncers = append(syncers, zapcore.Lock(&streamWriteSyncer{file: os.Stderr}))
 		default:
-			syncers = append(syncers, zapcore.Lock(zapcore.AddSync(&lumberjack.Logger{
+			lj := &lumberjack.Logger{
 				Filename:   path,
 				MaxSize:    opts.MaxSize,
 				MaxBackups: opts.MaxBackups,
 				MaxAge:     opts.MaxAge,
 				Compress:   opts.Compress,
 				LocalTime:  opts.LocalTime,
-			})))
+			}
+			closers = append(closers, lj)
+			syncers = append(syncers, zapcore.Lock(zapcore.AddSync(lj)))
 		}
 	}
+	return syncers, closers
+}
+
+func buildWriteSyncers(paths []string, opts *Options) []zapcore.WriteSyncer {
+	syncers, _ := buildWriteSyncersWithClosers(paths, opts)
 	return syncers
 }
 
@@ -127,23 +135,40 @@ func NewWriter(paths []string, opts *Options, fallback io.Writer) io.Writer {
 // If paths is empty, returns the specified fallback WriteSyncer.
 // If fallback is nil, defaults to os.Stdout wrapped as WriteSyncer.
 func NewWriteSyncer(paths []string, opts *Options, fallback zapcore.WriteSyncer) zapcore.WriteSyncer {
+	ws, _ := NewWriteSyncerWithClosers(paths, opts, fallback)
+	return ws
+}
+
+// NewWriteSyncerWithClosers creates a zapcore.WriteSyncer and returns a close
+// function that closes any underlying rotating file handles opened for paths.
+func NewWriteSyncerWithClosers(paths []string, opts *Options, fallback zapcore.WriteSyncer) (zapcore.WriteSyncer, func() error) {
+	noop := func() error { return nil }
 	if len(paths) == 0 || paths[0] == "" {
 		if fallback == nil {
-			return zapcore.Lock(zapcore.AddSync(os.Stdout))
+			return zapcore.Lock(zapcore.AddSync(os.Stdout)), noop
 		}
-		return fallback
+		return fallback, noop
 	}
 
 	if opts == nil {
 		opts = DefaultOptions()
 	}
 
-	syncers := buildWriteSyncers(paths, opts)
+	syncers, closers := buildWriteSyncersWithClosers(paths, opts)
 	if len(syncers) == 0 {
 		if fallback == nil {
-			return zapcore.Lock(zapcore.AddSync(os.Stdout))
+			return zapcore.Lock(zapcore.AddSync(os.Stdout)), noop
 		}
-		return fallback
+		return fallback, noop
 	}
-	return zapcore.NewMultiWriteSyncer(syncers...)
+	closeFn := func() error {
+		var firstErr error
+		for _, c := range closers {
+			if err := c.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
+	return zapcore.NewMultiWriteSyncer(syncers...), closeFn
 }

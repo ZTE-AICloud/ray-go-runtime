@@ -133,9 +133,10 @@ func NewAutoscaler(
 
 	// Assemble the instance manager and its subscribers (corresponds to the
 	// Python _init_instance_manager).
+	stoppedNodesReporter, _ := metricsReporter.(subscribers.StoppedNodesMetricsReporter)
 	instanceManager, cloudResourceMonitor, rayStopper, rayInstaller := initInstanceManager(
 		sessionName, cloudProvider, gcsClient, config,
-		rayStopErrorsQueue, rayInstallErrorsQueue)
+		rayStopErrorsQueue, rayInstallErrorsQueue, stoppedNodesReporter)
 
 	// Create the scheduler (when eventLogger is nil the scheduler skips logging).
 	sched := scheduler.NewResourceDemandScheduler(eventLogger)
@@ -247,10 +248,11 @@ func initInstanceManager(
 	config *instance_manager.AutoscalingConfig,
 	rayStopErrorsQueue chan error,
 	rayInstallErrorsQueue chan error,
+	stoppedNodesReporter subscribers.StoppedNodesMetricsReporter,
 ) (*instance_manager.InstanceManager, *subscribers.CloudResourceMonitor, *subscribers.RayStopper, *subscribers.ThreadedRayInstaller) {
 	instanceStorage := instance_manager.NewInstanceStorage(
 		sessionName, instance_manager.NewInMemoryStorage())
-	cloudInstanceUpdater := subscribers.NewCloudInstanceUpdater(cloudProvider)
+	cloudInstanceUpdater := subscribers.NewCloudInstanceUpdater(cloudProvider, stoppedNodesReporter)
 	rayStopper := subscribers.NewRayStopper(gcsClient, rayStopErrorsQueue)
 	instanceStatusUpdateSubscribers := []instance_manager.InstanceUpdatedSubscriber{
 		cloudInstanceUpdater,

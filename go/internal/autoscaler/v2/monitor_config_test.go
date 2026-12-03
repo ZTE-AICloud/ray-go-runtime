@@ -129,6 +129,24 @@ func TestNewMonitorV2Config_DefaultValues(t *testing.T) {
 	assert.Empty(t, config.StderrFilepath)
 }
 
+func TestNewMonitorV2Config_ExplicitEmptyLoggingFilenamePreserved(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	cmd := createTestMonitorCmd()
+	cmd.SetArgs([]string{
+		"--logs-dir=" + tmpDir,
+		"--logging-filename=",
+	})
+
+	err := cmd.Execute()
+	assert.NoError(t, err)
+
+	config, err := NewMonitorV2Config(cmd)
+	assert.NoError(t, err)
+	assert.NotNil(t, config)
+	assert.Equal(t, "", config.LoggingFilename)
+}
+
 // TestNewMonitorV2Config_EmptyGcsAddress tests an empty GCS address (optional parameter).
 func TestNewMonitorV2Config_EmptyGcsAddress(t *testing.T) {
 	tmpDir := t.TempDir()

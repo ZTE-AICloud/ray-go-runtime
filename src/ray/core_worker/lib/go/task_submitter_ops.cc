@@ -16,6 +16,7 @@
 
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -81,6 +82,13 @@ ICoreWorkerProvider &TaskSubmitterOperations::GetCoreWorkerProvider() {
   return *g_core_worker_provider;
 }
 
+void TaskSubmitterOperations::CheckStatusOrThrow(const char *op_name,
+                                                 const ray::Status &status) {
+  if (!status.ok()) {
+    throw std::runtime_error(std::string(op_name) + " failed: " + status.ToString());
+  }
+}
+
 std::vector<ray::rpc::ObjectReference> TaskSubmitterOperations::SubmitTask(
     ray::Language language,
     const std::vector<std::string> &function_descriptor,
@@ -133,14 +141,17 @@ ray::ActorID TaskSubmitterOperations::CreateActor(
   // Build actor creation options
   ray::core::ActorCreationOptions actor_options = BuildActorOptions(options);
 
-  // Create actor
+  // Create actor. Surface recoverable statuses (e.g. Status::NotFound,
+  // Status::OutOfResource, Status::Invalid) as exceptions instead of aborting
+  // the process.
   ray::ActorID actor_id;
-  RAY_CHECK_OK(core_worker.CreateActor(ray_function,
-                                       task_args,
-                                       actor_options,
-                                       /*extension_data=*/"",
-                                       /*call_site=*/"",
-                                       &actor_id));
+  CheckStatusOrThrow("CreateActor",
+                     core_worker.CreateActor(ray_function,
+                                             task_args,
+                                             actor_options,
+                                             /*extension_data=*/"",
+                                             /*call_site=*/"",
+                                             &actor_id));
 
   return actor_id;
 }
@@ -162,17 +173,21 @@ std::vector<ray::rpc::ObjectReference> TaskSubmitterOperations::SubmitActorTask(
   // Build task options
   ray::core::TaskOptions task_options = BuildTaskOptions(options);
 
-  // Submit actor task
+  // Submit actor task. Surface recoverable statuses (e.g. Status::NotFound,
+  // Status::OutOfResource, Status::Invalid) as exceptions instead of aborting
+  // the process.
   std::vector<ray::rpc::ObjectReference> return_refs;
-  RAY_CHECK_OK(core_worker.SubmitActorTask(actor_id,
-                                           ray_function,
-                                           task_args,
-                                           task_options,
-                                           options.max_retries,
-                                           /*retry_exceptions=*/false,
-                                           /*serialized_retry_exception_allowlist=*/"",
-                                           /*call_site=*/"",
-                                           return_refs));
+  CheckStatusOrThrow(
+      "SubmitActorTask",
+      core_worker.SubmitActorTask(actor_id,
+                                  ray_function,
+                                  task_args,
+                                  task_options,
+                                  options.max_retries,
+                                  /*retry_exceptions=*/false,
+                                  /*serialized_retry_exception_allowlist=*/"",
+                                  /*call_site=*/"",
+                                  return_refs));
 
   return return_refs;
 }

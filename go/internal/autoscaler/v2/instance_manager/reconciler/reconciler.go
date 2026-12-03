@@ -170,6 +170,7 @@ func (r *Reconciler) stepNext(
 	nonTerminatedCloudInstances map[string]autoscaler.CloudInstance,
 	asConfig *instance_manager.AutoscalingConfig,
 ) {
+	r.handleMissingRayNodes(rayClusterResourceState.NodeStates)
 	// handleStuckInstances handles the stuck instances.
 	r.handleStuckInstances(asConfig.GetInstanceReconcileConfig())
 	// scaleCluster scales the cluster per the scheduler decisions.
@@ -184,6 +185,10 @@ func (r *Reconciler) stepNext(
 	}
 
 	r.fillAutoscalingState(autoscalingState)
+
+	// Reclaim long-TERMINATED and ALLOCATION_FAILED records last so
+	// fillAutoscalingState still reports instances terminated in this cycle.
+	r.gcTerminatedInstances(asConfig.GetInstanceReconcileConfig(), rayClusterResourceState.NodeStates)
 }
 
 // getImInstances gets all the instance manager instances and the storage

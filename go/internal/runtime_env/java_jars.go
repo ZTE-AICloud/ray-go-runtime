@@ -21,7 +21,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/ray-project/ray/go/internal/common"
 	"github.com/ray-project/ray/go/pkg/gcs"
@@ -171,7 +170,8 @@ func (p *JavaJarsPlugin) Create(
 }
 
 // ModifyContext modifies the context to set up the Java JAR files.
-// It prepends the JAR file paths to the CLASSPATH environment variable.
+// It appends the downloaded JAR directories/paths to context.JavaJars,
+// matching Python's JavaJarsPlugin.modify_context.
 func (p *JavaJarsPlugin) ModifyContext(
 	uris []string,
 	runtimeEnv *RuntimeEnv,
@@ -182,24 +182,19 @@ func (p *JavaJarsPlugin) ModifyContext(
 		return nil
 	}
 
-	var jarPaths []string
 	for _, uri := range uris {
 		localPath := getJarLocalPath(uri, p.resourcesDir)
-		jarPaths = append(jarPaths, localPath)
+		// If the URI was unpacked into a directory, pass the directory path.
+		if !common.IsPath(uri) {
+			localDir := GetLocalDirFromURI(uri, p.resourcesDir)
+			if info, err := os.Stat(localDir); err == nil && info.IsDir() {
+				localPath = localDir
+			}
+		}
+		context.JavaJars = append(context.JavaJars, localPath)
 	}
 
-	classpath := strings.Join(jarPaths, string(os.PathListSeparator))
-
-	if existingClasspath, ok := context.EnvVars[ClassPathEnvVar]; ok && existingClasspath != "" {
-		classpath = classpath + string(os.PathListSeparator) + existingClasspath
-	}
-
-	if context.EnvVars == nil {
-		context.EnvVars = make(map[string]string)
-	}
-	context.EnvVars[ClassPathEnvVar] = classpath
-
-	log.Log.Info("Set CLASSPATH for Java JARs", "classpath", classpath)
+	log.Log.Info("Added Java JARs to runtime env context", "java_jars", context.JavaJars)
 	return nil
 }
 

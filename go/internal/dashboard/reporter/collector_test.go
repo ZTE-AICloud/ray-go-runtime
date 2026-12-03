@@ -2,6 +2,7 @@ package reporter
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/ray-project/ray/go/internal/dashboard/agent"
@@ -423,4 +424,63 @@ func TestSwapUsageIsCgroupScopedOrAbsent(t *testing.T) {
 	if info.Total > 0 && (info.Percent < 0 || info.Percent > 100) {
 		t.Errorf("swap percent = %v, want 0..100", info.Percent)
 	}
+}
+
+func TestRedactCmdline(t *testing.T) {
+	t.Run("serialized-runtime-env-context equals form", func(t *testing.T) {
+		cmdline := []string{
+			"python",
+			"setup_worker.py",
+			"--node-ip-address=127.0.0.1",
+			`--serialized-runtime-env-context={"env_vars":{"MY_SECRET":"top-secret-42"},"py_executable":"python"}`,
+			"--worker-id=abc",
+		}
+		got := redactCmdline(cmdline)
+		if len(got) != len(cmdline) {
+			t.Fatalf("len = %d, want %d", len(got), len(cmdline))
+		}
+		if got[0] != "python" || got[1] != "setup_worker.py" || got[2] != "--node-ip-address=127.0.0.1" || got[4] != "--worker-id=abc" {
+			t.Fatalf("non-context args modified: %v", got)
+		}
+		if strings.Contains(got[3], "top-secret-42") {
+			t.Fatalf("secret leaked in cmdline: %s", got[3])
+		}
+		if !strings.Contains(got[3], `"MY_SECRET":"<redacted>"`) {
+			t.Fatalf("expected redacted env_var key preserved, got %s", got[3])
+		}
+		if !strings.Contains(got[3], `"py_executable":"python"`) {
+			t.Fatalf("expected non-secret field preserved, got %s", got[3])
+		}
+	})
+
+	t.Run("runtime-env-context equals and two-arg forms", func(t *testing.T) {
+		cmdline := []string{
+			"worker",
+			`--runtime-env-context={"env_vars":{"A":"sec-a"}}`,
+			"--serialized-runtime-env-context",
+			`{"env_vars":{"B":"sec-b"}}`,
+		}
+		got := redactCmdline(cmdline)
+		joined := strings.Join(got, " ")
+		if strings.Contains(joined, "sec-a") || strings.Contains(joined, "sec-b") {
+			t.Fatalf("secret leaked in %v", got)
+		}
+		if !strings.Contains(got[1], `"A":"<redacted>"`) || !strings.Contains(got[3], `"B":"<redacted>"`) {
+			t.Fatalf("unexpected redacted args: %v", got)
+		}
+	})
+
+	t.Run("malformed json fails closed and empty env_vars stays unchanged", func(t *testing.T) {
+		cmdline := []string{
+			"--serialized-runtime-env-context={not-valid-json",
+			`--serialized-runtime-env-context={"py_executable":"python"}`,
+		}
+		got := redactCmdline(cmdline)
+		if got[0] != "--serialized-runtime-env-context=<redacted>" {
+			t.Fatalf("malformed json = %q, want fail-closed placeholder", got[0])
+		}
+		if got[1] != cmdline[1] {
+			t.Fatalf("no-secret arg = %q, want unchanged %q", got[1], cmdline[1])
+		}
+	})
 }

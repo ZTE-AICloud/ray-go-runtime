@@ -44,16 +44,23 @@ func (e *ZapError) Error() string {
 
 // New creates a logr.Logger instance using Zap as the underlying implementation.
 func New(opts *Options) (logr.Logger, error) {
+	logger, _, err := NewWithCloser(opts)
+	return logger, err
+}
+
+// NewWithCloser creates a logr.Logger and a close function that flushes and
+// closes any underlying rotating log file handles.
+func NewWithCloser(opts *Options) (logr.Logger, func() error, error) {
 	if opts == nil {
 		opts = DefaultOptions()
 	}
 
-	zapLogger, err := buildZapLogger(opts)
+	zapLogger, closeFn, err := buildZapLoggerWithCloser(opts)
 	if err != nil {
-		return logr.Discard(), err
+		return logr.Discard(), func() error { return nil }, err
 	}
 
-	return zapr.NewLogger(zapLogger), nil
+	return zapr.NewLogger(zapLogger), closeFn, nil
 }
 
 // NewRaw creates a raw zap.Logger instance.
@@ -62,17 +69,25 @@ func NewRaw(opts *Options) (*zap.Logger, error) {
 		opts = DefaultOptions()
 	}
 
-	return buildZapLogger(opts)
+	zapLogger, _, err := buildZapLoggerWithCloser(opts)
+	return zapLogger, err
 }
 
 // buildZapLogger builds a Zap Logger with Tee output.
 func buildZapLogger(opts *Options) (*zap.Logger, error) {
+	zl, _, err := buildZapLoggerWithCloser(opts)
+	return zl, err
+}
+
+// buildZapLoggerWithCloser builds a Zap Logger with Tee output and returns a
+// closer for any opened file writers.
+func buildZapLoggerWithCloser(opts *Options) (*zap.Logger, func() error, error) {
 	// stdout and stderr need separate encoders to avoid concurrent write conflicts
 	stdoutEncoder := newEncoder(opts)
 	stderrEncoder := newEncoder(opts)
 
 	// Create stdout output (Info/Debug level only)
-	stdoutWriter := lumberjack.NewWriteSyncer(
+	stdoutWriter, closeStdout := lumberjack.NewWriteSyncerWithClosers(
 		opts.OutputPaths,
 		opts.Rotation,
 		zapcore.AddSync(os.Stdout),
@@ -86,7 +101,7 @@ func buildZapLogger(opts *Options) (*zap.Logger, error) {
 	stdoutCore := zapcore.NewCore(stdoutEncoder, stdoutWriter, stdoutLevel)
 
 	// Create stderr output (Warn/Error level only)
-	stderrWriter := lumberjack.NewWriteSyncer(
+	stderrWriter, closeStderr := lumberjack.NewWriteSyncerWithClosers(
 		opts.ErrorOutputPaths,
 		opts.Rotation,
 		zapcore.AddSync(os.Stderr),
@@ -115,7 +130,17 @@ func buildZapLogger(opts *Options) (*zap.Logger, error) {
 		options = append(options, zap.AddStacktrace(zapcore.ErrorLevel))
 	}
 
-	return zap.New(teeCore, options...), nil
+	zl := zap.New(teeCore, options...)
+	closeFn := func() error {
+		_ = zl.Sync()
+		err1 := closeStdout()
+		err2 := closeStderr()
+		if err1 != nil {
+			return err1
+		}
+		return err2
+	}
+	return zl, closeFn, nil
 }
 
 // SetupDefaultLogger initializes the global Logger with default Zap configuration.
@@ -182,19 +207,26 @@ func SetupDefaultLogger(opts ...Option) error {
 //	)
 //	dashboardLogger.Info("dashboard initialized")
 func SetupComponentLogger(opts ...Option) logr.Logger {
+	logger, _ := SetupComponentLoggerWithCloser(opts...)
+	return logger
+}
+
+// SetupComponentLoggerWithCloser creates an independent component logger and
+// returns a close function that releases any opened log file handles.
+func SetupComponentLoggerWithCloser(opts ...Option) (logr.Logger, func() error) {
 	options := applyOptions(opts...)
 
-	logger, err := New(options)
+	logger, closeFn, err := NewWithCloser(options)
 	if err != nil {
 		// Create fallback logger with default options
-		fallbackLogger, _ := New(DefaultOptions())
+		fallbackLogger, fallbackClose, _ := NewWithCloser(DefaultOptions())
 
 		// Log the error using the fallback logger
 		fallbackLogger.Error(err, "failed to create component logger, using fallback")
 
 		// Return the fallback logger instead of Discard
-		return fallbackLogger
+		return fallbackLogger, fallbackClose
 	}
 
-	return logger
+	return logger, closeFn
 }

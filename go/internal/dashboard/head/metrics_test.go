@@ -15,6 +15,9 @@
 package head
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -42,5 +45,52 @@ func TestNewMetricsRegistryRegistersInitAttempts(t *testing.T) {
 	// The registry gathers the counter without error, i.e. it is registered.
 	if _, err := reg.Registry.Gather(); err != nil {
 		t.Fatalf("gather registry: %v", err)
+	}
+}
+
+func TestMetricsRegistryServerAuth(t *testing.T) {
+	reg := NewMetricsRegistry(&HeadConfig{SessionName: "sess"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := reg.Start(ctx, "127.0.0.1", 0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	t.Setenv("RAY_AUTH_MODE", "token")
+	t.Setenv("RAY_AUTH_TOKEN", "head-metrics-secret")
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+
+	// Missing token -> 401.
+	rec := httptest.NewRecorder()
+	reg.server.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token = %d, want 401", rec.Code)
+	}
+
+	// Wrong token -> 403.
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	reg.server.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("wrong token = %d, want 403", rec.Code)
+	}
+
+	// Valid token -> 200.
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer head-metrics-secret")
+	rec = httptest.NewRecorder()
+	reg.server.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid token = %d, want 200", rec.Code)
+	}
+
+	// Skipped via RAY_AUTH_SKIP_METRICS=1 -> 200 without token.
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "1")
+	rec = httptest.NewRecorder()
+	reg.server.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("skip metrics = %d, want 200", rec.Code)
 	}
 }

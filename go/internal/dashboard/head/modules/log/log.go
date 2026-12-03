@@ -503,6 +503,7 @@ func (l *LogHead) streamLogFile(ctx context.Context, w io.Writer, nodeID, filena
 			return errors.New(vals[0])
 		}
 	}
+	flusher, _ := w.(http.Flusher)
 	var buf []byte
 	for {
 		reply, err := stream.Recv()
@@ -519,18 +520,29 @@ func (l *LogHead) streamLogFile(ctx context.Context, w io.Writer, nodeID, filena
 				if _, err := w.Write(buf[:idx+1]); err != nil {
 					return err
 				}
+				if flusher != nil {
+					flusher.Flush()
+				}
 				buf = buf[idx+1:]
 			}
 		} else {
 			if _, err := w.Write(reply.Data); err != nil {
 				return err
 			}
+			if flusher != nil {
+				flusher.Flush()
+			}
 		}
 	}
 	if filterANSI && len(buf) > 0 {
-		_, err = w.Write(buf)
+		if _, err := w.Write(buf); err != nil {
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
-	return err
+	return nil
 }
 
 // categorizeLogFiles groups the log files by component, aligned with

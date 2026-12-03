@@ -15,14 +15,22 @@
 package logmonitor
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
+
+// isSignalZeroAlive interprets the result of kill(pid, 0): nil means the
+// process exists and can be signaled, and EPERM means the process exists under
+// a different user/privilege context (matching psutil.Process.is_running()).
+func isSignalZeroAlive(err error) bool {
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
 
 func defaultIsProcAlive(pid int) bool {
 	process, err := os.FindProcess(pid)
 	if err != nil {
 		return false
 	}
-	return process.Signal(syscall.Signal(0)) == nil
+	return isSignalZeroAlive(process.Signal(syscall.Signal(0)))
 }

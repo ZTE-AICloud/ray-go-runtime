@@ -32,6 +32,7 @@ import (
 	"github.com/ray-project/ray/go/internal/autoscaler/v2/scheduler"
 	"github.com/ray-project/ray/go/internal/common"
 	"github.com/ray-project/ray/go/internal/common/usage"
+	"github.com/ray-project/ray/go/internal/dashboard/auth"
 	"github.com/ray-project/ray/go/internal/event"
 	"github.com/ray-project/ray/go/pkg/gcs"
 	"github.com/ray-project/ray/go/pkg/ids"
@@ -207,7 +208,13 @@ func NewAutoscalerMonitor(address string, configReader instance_manager.IConfigR
 		if err != nil {
 			log.Log.V(1).Error(err, "failed to get event logger")
 		} else {
-			monitor.eventLogger, err = NewAutoscalerEventLogger(rayEventLogger)
+			logClusterShape := true
+			if configReader != nil {
+				if cachedCfg, cfgErr := configReader.GetCachedAutoscalingConfig(); cfgErr == nil && cachedCfg != nil {
+					logClusterShape = cachedCfg.GetProvider() != instance_manager.ProviderReadOnly
+				}
+			}
+			monitor.eventLogger, err = NewAutoscalerEventLogger(rayEventLogger, logClusterShape)
 			if err != nil {
 				log.Log.V(1).Error(err, "failed to create AutoscalerEventLogger")
 				monitor.eventLogger = nil
@@ -429,7 +436,7 @@ func (monitor *AutoscalerMonitor) createHTTPServer(port int, registry *prometheu
 
 	server := &http.Server{
 		Addr:         addr,
-		Handler:      mux,
+		Handler:      auth.MetricsAuthMiddleware(mux),
 		ReadTimeout:  10 * time.Second, // Read timeout
 		WriteTimeout: 10 * time.Second, // Write timeout
 		IdleTimeout:  60 * time.Second, // Idle connection timeout

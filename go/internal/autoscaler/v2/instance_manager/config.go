@@ -413,6 +413,10 @@ type InstanceReconcileConfig struct {
 	// MaxNumRetryRequestToAllocate is the max number of retries re-queueing a
 	// REQUESTED instance after the allocation times out.
 	MaxNumRetryRequestToAllocate int
+	// TerminatedInstanceGCRetentionS is how long (seconds) to retain terminal
+	// (TERMINATED / ALLOCATION_FAILED) instance records before garbage
+	// collecting them from storage. A negative value disables GC.
+	TerminatedInstanceGCRetentionS int
 }
 
 // envInteger reads an integer env var, returning the default when unset or
@@ -436,12 +440,13 @@ func envInteger(name string, defaultValue int) int {
 func NewInstanceReconcileConfig() *InstanceReconcileConfig {
 	return &InstanceReconcileConfig{
 		RequestStatusTimeoutS:          envInteger("RAY_AUTOSCALER_RECONCILE_REQUEST_STATUS_TIMEOUT_S", 10*60),
-		AllocateStatusTimeoutS:         envInteger("RAY_AUTOSCALER_RECONCILE_ALLOCATE_STATUS_TIMEOUT_S", 300),
+		AllocateStatusTimeoutS:         envInteger("RAY_AUTOSCALER_RECONCILE_ALLOCATE_STATUS_TIMEOUT_S", 60*60),
 		RayInstallStatusTimeoutS:       envInteger("RAY_AUTOSCALER_RECONCILE_RAY_INSTALL_STATUS_TIMEOUT_S", 30*60),
 		TerminatingStatusTimeoutS:      envInteger("RAY_AUTOSCALER_RECONCILE_TERMINATING_STATUS_TIMEOUT_S", 300),
 		RayStopRequestedStatusTimeoutS: envInteger("RAY_AUTOSCALER_RECONCILE_RAY_STOP_REQUESTED_STATUS_TIMEOUT_S", 300),
 		TransientStatusWarnIntervalS:   envInteger("RAY_AUTOSCALER_RECONCILE_TRANSIENT_STATUS_WARN_INTERVAL_S", 90),
 		MaxNumRetryRequestToAllocate:   envInteger("RAY_AUTOSCALER_RECONCILE_MAX_NUM_RETRY_REQUEST_TO_ALLOCATE", 3),
+		TerminatedInstanceGCRetentionS: envInteger("RAY_AUTOSCALER_RECONCILE_TERMINATED_INSTANCE_GC_RETENTION_S", 24*60*60),
 	}
 }
 

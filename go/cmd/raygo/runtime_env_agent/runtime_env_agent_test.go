@@ -16,6 +16,7 @@ package runtime_env_agent
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -414,5 +415,77 @@ func TestRunRuntimeEnvAgentWindows(t *testing.T) {
 	err := runAgentWithFakeGCS(t, runRuntimeEnvAgent)
 	if err != nil {
 		t.Errorf("runRuntimeEnvAgent on Windows returned error: %v", err)
+	}
+}
+
+func TestPersistPortAtomic(t *testing.T) {
+	dir := t.TempDir()
+	const fileName = "runtime_env_agent_port_abc123"
+	if err := persistPortAtomic(dir, fileName, 54321); err != nil {
+		t.Fatalf("persistPortAtomic failed: %v", err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(dir, fileName))
+	if err != nil {
+		t.Fatalf("failed to read persisted port file: %v", err)
+	}
+	if string(content) != "54321" {
+		t.Errorf("persisted port = %q, want %q", string(content), "54321")
+	}
+
+	// Ensure no leftover temp files remain in the directory.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != fileName {
+		t.Errorf("expected only %s in dir, got %d entries", fileName, len(entries))
+	}
+}
+
+func TestRunRuntimeEnvAgent_IPv6BindAndPortPersistence(t *testing.T) {
+	// Skip cleanly if IPv6 loopback is unavailable in the test environment.
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	_ = ln.Close()
+
+	baseDir, logDirPath, runtimeEnvDirPath := makeTempDirs(t)
+	sessDir := filepath.Join(baseDir, "session")
+	if err := os.MkdirAll(sessDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	origSessionDir, origNodeID := sessionDir, nodeID
+	t.Cleanup(func() {
+		sessionDir = origSessionDir
+		nodeID = origNodeID
+	})
+
+	nodeIPAddress = "::1"
+	runtimeEnvAgentPort = 0
+	gcsAddress = "127.0.0.1:6379"
+	clusterIDHex = testClusterIDHex
+	runtimeEnvDir = runtimeEnvDirPath
+	logDir = logDirPath
+	tempDir = baseDir
+	sessionDir = sessDir
+	nodeID = "ipv6node"
+	loggingLevel = "info"
+	loggingFilename = "test_ipv6.log"
+	loggingRotateBytes = 0
+	loggingRotateBackupCount = 0
+
+	if err := runAgentWithFakeGCS(t, runRuntimeEnvAgent); err != nil {
+		t.Fatalf("runRuntimeEnvAgent on IPv6 ::1 returned error: %v", err)
+	}
+
+	portBytes, err := os.ReadFile(filepath.Join(sessDir, "runtime_env_agent_port_ipv6node"))
+	if err != nil {
+		t.Fatalf("expected port file to be persisted for IPv6 bind: %v", err)
+	}
+	if strings.TrimSpace(string(portBytes)) == "" || strings.TrimSpace(string(portBytes)) == "0" {
+		t.Errorf("expected non-zero persisted port, got %q", string(portBytes))
 	}
 }

@@ -20,9 +20,11 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1178,5 +1180,66 @@ func TestGetUvURIWithComplexConfig(t *testing.T) {
 	}
 	if uri1 != uri2 {
 		t.Errorf("GetUvURI() not deterministic: uri1=%s, uri2=%s", uri1, uri2)
+	}
+}
+
+func TestUvProcessor_CheckUvExistence_UsesDoubleDashVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test is Unix-only")
+	}
+	tmpDir := t.TempDir()
+	venvBinDir := filepath.Join(tmpDir, "virtualenv", "bin")
+	if err := os.MkdirAll(venvBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Fake virtualenv python that succeeds only when invoked with "-m uv --version".
+	fakePy := filepath.Join(venvBinDir, "python")
+	script := "#!/bin/sh\nif [ \"$1\" = \"-m\" ] && [ \"$2\" = \"uv\" ] && [ \"$3\" = \"--version\" ]; then\n  echo \"uv 0.5.0\"\n  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(fakePy, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &UvProcessor{targetDir: tmpDir}
+	exists, err := p.checkUvExistence(context.Background(), tmpDir, tmpDir, nil)
+	if err != nil {
+		t.Fatalf("checkUvExistence unexpected error: %v", err)
+	}
+	if !exists {
+		t.Error("expected checkUvExistence to return true when 'python -m uv --version' succeeds")
+	}
+}
+
+func TestUvProcessor_InstallUvPackages_AcceptsStringSliceOptions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test is Unix-only")
+	}
+	tmpDir := t.TempDir()
+	venvBinDir := filepath.Join(tmpDir, "virtualenv", "bin")
+	if err := os.MkdirAll(venvBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	argsLog := filepath.Join(tmpDir, "uv_args.txt")
+	fakePy := filepath.Join(venvBinDir, "python")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$3\" = \"--version\" ]; then echo \"uv 0.5.0\"; exit 0; fi\nprintf '%%s\\n' \"$@\" > %q\nexit 0\n", argsLog)
+	if err := os.WriteFile(fakePy, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &UvProcessor{
+		targetDir: tmpDir,
+		uvConfig: map[string]interface{}{
+			"packages":               []string{"requests"},
+			"uv_pip_install_options": []string{"--no-cache", "--index-url", "https://example.com/simple"},
+		},
+	}
+	if err := p.installUvPackages(context.Background(), tmpDir, []string{"requests"}, tmpDir, nil); err != nil {
+		t.Fatalf("installUvPackages failed: %v", err)
+	}
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("failed to read args log: %v", err)
+	}
+	if !strings.Contains(string(rawArgs), "--index-url") || !strings.Contains(string(rawArgs), "https://example.com/simple") {
+		t.Errorf("expected []string uv_pip_install_options to be passed to uv pip install, got:\n%s", string(rawArgs))
 	}
 }

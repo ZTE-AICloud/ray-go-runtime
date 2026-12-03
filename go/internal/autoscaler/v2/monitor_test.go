@@ -18,13 +18,18 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/ray-project/ray/go/internal/autoscaler"
 	"github.com/ray-project/ray/go/internal/autoscaler/v2/instance_manager"
 	"github.com/ray-project/ray/go/internal/common/usage"
+	"github.com/ray-project/ray/go/internal/event"
 	"github.com/ray-project/ray/go/pkg/gcs"
 	"github.com/ray-project/ray/go/pkg/ids"
 	"github.com/ray-project/ray/go/proto"
@@ -1387,4 +1392,100 @@ func TestReportAutoscalingState_FailureLogsOnly(t *testing.T) {
 		am.reportAutoscalingState(&proto.AutoscalingState{})
 	})
 	assert.True(t, called)
+}
+
+type recordingEventLogSink struct {
+	messages *[]string
+}
+
+func (s recordingEventLogSink) Init(logr.RuntimeInfo) {}
+func (s recordingEventLogSink) Enabled(int) bool      { return true }
+func (s recordingEventLogSink) Info(_ int, msg string, _ ...any) {
+	*s.messages = append(*s.messages, msg)
+}
+func (s recordingEventLogSink) Error(_ error, msg string, _ ...any) {
+	*s.messages = append(*s.messages, msg)
+}
+func (s recordingEventLogSink) WithValues(...any) logr.LogSink { return s }
+func (s recordingEventLogSink) WithName(string) logr.LogSink   { return s }
+
+func TestAutoscalerEventLogger_SuppressesClusterShapeWhenDisabled(t *testing.T) {
+	launches := []*proto.LaunchRequest{{InstanceType: "worker-type", Count: 2}}
+	terms := []*proto.TerminationRequest{{
+		InstanceType: "worker-type",
+		Cause:        proto.TerminationRequest_IDLE,
+	}}
+	infeasible := []*proto.ResourceRequest{{
+		ResourcesBundle: map[string]float64{"GPU": 8},
+	}}
+	resources := map[string]float64{"CPU": 4}
+
+	// Read-only cluster (logClusterShape=false): suppress Adding/Removing/Resized
+	// while still logging infeasible resource warnings.
+	var roMsgs []string
+	roAdapter := event.NewEventLoggerAdapter(proto.Event_AUTOSCALER, logr.New(recordingEventLogSink{messages: &roMsgs}))
+	roLogger, err := NewAutoscalerEventLogger(roAdapter, false)
+	assert.NoError(t, err)
+	assert.NoError(t, roLogger.LogClusterSchedulingUpdate(resources, launches, terms, infeasible, nil, nil))
+	roText := strings.Join(roMsgs, "\n")
+	assert.NotContains(t, roText, "Adding 2 node(s)")
+	assert.NotContains(t, roText, "Removing 1 nodes")
+	assert.NotContains(t, roText, "Resized to")
+	assert.Contains(t, roText, "No available node types can fulfill resource requests")
+
+	// Normal cluster (logClusterShape=true): emit Adding/Removing/Resized events.
+	var rwMsgs []string
+	rwAdapter := event.NewEventLoggerAdapter(proto.Event_AUTOSCALER, logr.New(recordingEventLogSink{messages: &rwMsgs}))
+	rwLogger, err := NewAutoscalerEventLogger(rwAdapter, true)
+	assert.NoError(t, err)
+	assert.NoError(t, rwLogger.LogClusterSchedulingUpdate(resources, launches, terms, nil, nil, nil))
+	rwText := strings.Join(rwMsgs, "\n")
+	assert.Contains(t, rwText, "Adding 2 node(s) of type worker-type.")
+	assert.Contains(t, rwText, "Removing 1 nodes of type worker-type (idle).")
+	assert.Contains(t, rwText, "Resized to 4 CPUs.")
+}
+
+func TestAutoscalerMonitorMetricsAuth(t *testing.T) {
+	am := &AutoscalerMonitor{}
+	srv, err := am.createHTTPServer(0, prometheus.NewRegistry(), "127.0.0.1")
+	assert.NoError(t, err)
+	assert.NotNil(t, srv)
+
+	t.Setenv("RAY_AUTH_MODE", "token")
+	t.Setenv("RAY_AUTH_TOKEN", "autoscaler-secret")
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+
+	// Missing token -> 401.
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	// Invalid token -> 403.
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// Valid token -> 200.
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer autoscaler-secret")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Skipped via RAY_AUTH_SKIP_METRICS=1 -> 200 without token.
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "1")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	// Auth disabled with unexpected Authorization header -> 401.
+	t.Setenv("RAY_AUTH_MODE", "disabled")
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer autoscaler-secret")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 }

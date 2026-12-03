@@ -170,12 +170,11 @@ func TestJavaJarsPlugin_ModifyContext_SingleURI(t *testing.T) {
 		t.Errorf("Expected no error, got %v", err)
 	}
 
-	classpath, ok := context.EnvVars["CLASSPATH"]
-	if !ok {
-		t.Error("Expected CLASSPATH to be set")
+	if len(context.JavaJars) != 1 || context.JavaJars[0] != jarFile {
+		t.Errorf("Expected JavaJars = [%s], got %v", jarFile, context.JavaJars)
 	}
-	if classpath != jarFile {
-		t.Errorf("Expected CLASSPATH = %s, got %s", jarFile, classpath)
+	if _, ok := context.EnvVars["CLASSPATH"]; ok {
+		t.Error("Expected CLASSPATH not to be set by JavaJarsPlugin.ModifyContext")
 	}
 }
 
@@ -206,20 +205,14 @@ func TestJavaJarsPlugin_ModifyContext_MultipleURIs(t *testing.T) {
 		t.Errorf("Expected no error, got %v", err)
 	}
 
-	classpath, ok := context.EnvVars["CLASSPATH"]
-	if !ok {
-		t.Error("Expected CLASSPATH to be set")
-	}
-
-	// Both JAR files should appear in the CLASSPATH.
-	expectedPath := jar1 + string(os.PathListSeparator) + jar2
-	if classpath != expectedPath {
-		t.Errorf("Expected CLASSPATH = %s, got %s", expectedPath, classpath)
+	// Both JAR files should appear in JavaJars.
+	if len(context.JavaJars) != 2 || context.JavaJars[0] != jar1 || context.JavaJars[1] != jar2 {
+		t.Errorf("Expected JavaJars = [%s, %s], got %v", jar1, jar2, context.JavaJars)
 	}
 }
 
 // TestJavaJarsPlugin_ModifyContext_AppendExisting tests appending to an
-// existing CLASSPATH.
+// existing JavaJars slice without touching CLASSPATH.
 func TestJavaJarsPlugin_ModifyContext_AppendExisting(t *testing.T) {
 	tmpDir := t.TempDir()
 	jarFile := filepath.Join(tmpDir, "test.jar")
@@ -231,9 +224,8 @@ func TestJavaJarsPlugin_ModifyContext_AppendExisting(t *testing.T) {
 		resourcesDir: tmpDir,
 	}
 	context := &RuntimeEnvContext{
-		EnvVars: map[string]string{
-			"CLASSPATH": "/existing/path",
-		},
+		JavaJars: []string{"/existing/jar.jar"},
+		EnvVars:  map[string]string{"CLASSPATH": "/existing/path"},
 	}
 
 	uris := []string{jarFile}
@@ -242,15 +234,11 @@ func TestJavaJarsPlugin_ModifyContext_AppendExisting(t *testing.T) {
 		t.Errorf("Expected no error, got %v", err)
 	}
 
-	classpath, ok := context.EnvVars["CLASSPATH"]
-	if !ok {
-		t.Error("Expected CLASSPATH to be set")
+	if len(context.JavaJars) != 2 || context.JavaJars[0] != "/existing/jar.jar" || context.JavaJars[1] != jarFile {
+		t.Errorf("Expected JavaJars = [/existing/jar.jar, %s], got %v", jarFile, context.JavaJars)
 	}
-
-	// The new JAR path should come first.
-	expectedPath := jarFile + string(os.PathListSeparator) + "/existing/path"
-	if classpath != expectedPath {
-		t.Errorf("Expected CLASSPATH = %s, got %s", expectedPath, classpath)
+	if context.EnvVars["CLASSPATH"] != "/existing/path" {
+		t.Errorf("Expected existing CLASSPATH untouched, got %s", context.EnvVars["CLASSPATH"])
 	}
 }
 
@@ -268,14 +256,9 @@ func TestJavaJarsPlugin_ModifyContext_NoValidation(t *testing.T) {
 		t.Errorf("Expected no error for non-existent file, got %v", err)
 	}
 
-	classpath, ok := context.EnvVars["CLASSPATH"]
-	if !ok {
-		t.Error("Expected CLASSPATH to be set")
-	}
-
 	expectedPath := "/nonexistent/path/file.jar"
-	if classpath != expectedPath {
-		t.Errorf("Expected CLASSPATH=%s, got %s", expectedPath, classpath)
+	if len(context.JavaJars) != 1 || context.JavaJars[0] != expectedPath {
+		t.Errorf("Expected JavaJars=[%s], got %v", expectedPath, context.JavaJars)
 	}
 }
 

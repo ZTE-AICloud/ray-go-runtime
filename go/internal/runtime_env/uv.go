@@ -173,7 +173,7 @@ func (p *UvProcessor) checkUvExistence(ctx context.Context, path string, cwd str
 		python,
 		"-m",
 		"uv",
-		"version",
+		"--version",
 	}
 
 	cmdIndexGen := newCmdIndexGen()
@@ -249,16 +249,12 @@ func (p *UvProcessor) installUvPackages(ctx context.Context, path string, uvPack
 		requirementsFile,
 	}
 
-	// Collect the uv pip install options.
+	// Collect the uv pip install options (supports both []string and []interface{}).
 	uvOptListRaw, ok := p.uvConfig["uv_pip_install_options"]
 	var uvOptList []string
 	if ok && uvOptListRaw != nil {
-		if opts, ok := uvOptListRaw.([]interface{}); ok {
-			for _, opt := range opts {
-				if optStr, ok := opt.(string); ok {
-					uvOptList = append(uvOptList, optStr)
-				}
-			}
+		if opts, err := toStringSlice(uvOptListRaw); err == nil {
+			uvOptList = opts
 		}
 	} else {
 		// Default options.
@@ -325,6 +321,9 @@ func (p *UvProcessor) Run(ctx context.Context) error {
 	}
 
 	// Wrap all of the logic so cleanup happens uniformly on failure.
+	if wd, ok := CreateWorkingDirFromContext(ctx); ok {
+		p.uvEnv[RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR] = wd
+	}
 	err := p.runWithCleanup(ctx, path, uvPackages, p.execCwd)
 	if err != nil {
 		log.Log.Info("Delete incomplete virtualenv", "path", path)
@@ -344,17 +343,10 @@ func (p *UvProcessor) runWithCleanup(ctx context.Context, path string, uvPackage
 
 	python := getVirtualenvPython(path)
 
-	// Check whether ray gets overridden.
-	if err := checkRay(ctx, python, execCwd); err != nil {
-		return err
-	}
-
-	// Install the uv packages.
-	if err := p.installUvPackages(ctx, path, uvPackages, execCwd, p.uvEnv); err != nil {
-		return err
-	}
-
-	return nil
+	// Check before and after installation that Ray is not overwritten.
+	return withCheckRay(ctx, python, execCwd, func() error {
+		return p.installUvPackages(ctx, path, uvPackages, execCwd, p.uvEnv)
+	})
 }
 
 // UvPlugin is the uv plugin.
@@ -477,13 +469,13 @@ func (p *UvPlugin) Create(ctx context.Context, uri string, runtimeEnv *RuntimeEn
 
 	targetDir := p.getPathFromHash(hashVal)
 
-	createForHash := func() (int64, error) {
+	createForHash := func(runCtx context.Context) (int64, error) {
 		processor, err := NewUvProcessor(targetDir, runtimeEnv)
 		if err != nil {
 			return 0, err
 		}
 
-		if err := processor.Run(ctx); err != nil {
+		if err := processor.Run(runCtx); err != nil {
 			return 0, err
 		}
 
@@ -514,16 +506,13 @@ func (p *UvPlugin) Create(ctx context.Context, uri string, runtimeEnv *RuntimeEn
 		return sizeBytes, nil
 	}
 
-	// Create a context used for cancellation.
-	createCtx, cancelFunc := context.WithCancel(context.Background())
+	// Create a child context so either parent cancellation or DeleteURI can
+	// cancel the in-flight installation without leaking the context.
+	createCtx, cancelFunc := context.WithCancel(ctx)
+	defer cancelFunc()
 	p.creatingTaskMu.Lock()
 	p.creatingTask[hashVal] = cancelFunc
 	p.creatingTaskMu.Unlock()
-
-	// Use createCtx in place of ctx (note: the parameter ctx cannot be
-	// reassigned here because Go passes arguments by value).
-	// The closure must reference createCtx instead.
-	_ = createCtx // avoid an unused-variable error
 
 	defer func() {
 		p.creatingTaskMu.Lock()
@@ -531,7 +520,7 @@ func (p *UvPlugin) Create(ctx context.Context, uri string, runtimeEnv *RuntimeEn
 		p.creatingTaskMu.Unlock()
 	}()
 
-	sizeBytes, err = createForHash()
+	sizeBytes, err = createForHash(createCtx)
 	if err != nil {
 		return 0, err
 	}

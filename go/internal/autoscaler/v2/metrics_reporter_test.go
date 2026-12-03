@@ -457,6 +457,49 @@ func TestAutoscalerMetricsReporter_Integration(t *testing.T) {
 	})
 }
 
+func TestAutoscalerMetricsReporter_StoppedNodesNotOvercountedOnReportInstances(t *testing.T) {
+	promMetrics, err := autoscaler.NewAutoscalerPrometheusMetrics("stopped-nodes-test")
+	assert.NoError(t, err)
+
+	reporter, err := NewAutoscalerMetricsReporter(promMetrics)
+	assert.NoError(t, err)
+
+	instances := []proto.Instance{
+		{InstanceType: "worker-node", Status: proto.Instance_TERMINATED},
+		{InstanceType: "worker-node", Status: proto.Instance_TERMINATED},
+	}
+	nodeTypeConfigs := map[service.NodeType]instance_manager.NodeTypeConfig{
+		"worker-node": {},
+	}
+
+	getStoppedNodes := func() float64 {
+		mfs, err := promMetrics.Registry.Gather()
+		assert.NoError(t, err)
+		for _, mf := range mfs {
+			if mf.GetName() == "autoscaler_stopped_nodes" {
+				for _, m := range mf.GetMetric() {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+		return 0
+	}
+
+	// Repeated reconcile cycles reporting historical TERMINATED instances must
+	// not keep incrementing StoppedNodes.
+	assert.NoError(t, reporter.ReportInstances(instances, nodeTypeConfigs))
+	assert.NoError(t, reporter.ReportInstances(instances, nodeTypeConfigs))
+	assert.NoError(t, reporter.ReportInstances(instances, nodeTypeConfigs))
+	assert.Equal(t, float64(0), getStoppedNodes())
+
+	// IncStoppedNodes increments once per terminated transition.
+	reporter.IncStoppedNodes(2)
+	assert.Equal(t, float64(2), getStoppedNodes())
+	reporter.IncStoppedNodes(0)
+	reporter.IncStoppedNodes(-1)
+	assert.Equal(t, float64(2), getStoppedNodes())
+}
+
 // BenchmarkAutoscalerMetricsReporter_ReportInstances benchmarks the ReportInstances performance.
 func BenchmarkAutoscalerMetricsReporter_ReportInstances(b *testing.B) {
 	promMetrics, _ := autoscaler.NewAutoscalerPrometheusMetrics("benchmark")

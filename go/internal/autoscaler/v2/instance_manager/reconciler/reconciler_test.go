@@ -806,17 +806,24 @@ func TestStuckInstancesRayStopRequested(t *testing.T) {
 			id:          "no-update",
 			status:      curStatus,
 			statusTimes: []statusTime{{curStatus, (curTimeS - timeoutS + 1) * sToNs}},
-			rayNodeId:   "r-1",
+			rayNodeId:   nodeHex("r-1"),
 		}),
 		createInstance(instanceSpec{
 			id:          "updated",
 			status:      curStatus,
 			statusTimes: []statusTime{{curStatus, (curTimeS - timeoutS - 1) * sToNs}},
-			rayNodeId:   "r-2",
+			rayNodeId:   nodeHex("r-2"),
 		}),
 	)
 
-	e.reconcile(t, reconcileOpts{})
+	// Both nodes are still RUNNING in GCS so handleMissingRayNodes does not
+	// mark them RAY_STOPPED before the stuck-timeout handler runs.
+	rayNodes := []*proto.NodeState{
+		rayNode("r-1", proto.NodeStatus_RUNNING, "", ""),
+		rayNode("r-2", proto.NodeStatus_RUNNING, "", ""),
+	}
+
+	e.reconcile(t, reconcileOpts{rayNodes: rayNodes})
 
 	instances := getInstances(t, e.instanceStorage)
 	assert.Equal(t, curStatus, instances["no-update"].Status)
@@ -1672,4 +1679,143 @@ func TestReconcile_PropagatesCloudInstanceLaunchConfigHashToTerminateOutdated(t 
 	assert.Equal(t, proto.Instance_RAY_STOP_REQUESTED, instances["i-old"].Status)
 	assert.Equal(t, proto.Instance_RAY_RUNNING, instances["i-new"].Status)
 	assert.Equal(t, proto.Instance_RAY_RUNNING, instances["i-head"].Status)
+}
+
+func TestHandleMissingRayNodes(t *testing.T) {
+	e := newTestEnv(t)
+	preventLaunches(t)
+
+	addInstances(t, e.instanceStorage,
+		createInstance(instanceSpec{
+			id:              "head",
+			status:          proto.Instance_RAY_RUNNING,
+			cloudInstanceId: "c-head",
+			rayNodeId:       nodeHex("r-head"),
+			nodeKind:        proto.NodeKind_HEAD,
+		}),
+		createInstance(instanceSpec{
+			id:              "worker-present",
+			status:          proto.Instance_RAY_RUNNING,
+			cloudInstanceId: "c-1",
+			rayNodeId:       nodeHex("r-1"),
+			nodeKind:        proto.NodeKind_WORKER,
+		}),
+		createInstance(instanceSpec{
+			id:              "worker-missing-running",
+			status:          proto.Instance_RAY_RUNNING,
+			cloudInstanceId: "c-2",
+			rayNodeId:       nodeHex("r-2"),
+			nodeKind:        proto.NodeKind_WORKER,
+		}),
+		createInstance(instanceSpec{
+			id:              "worker-missing-stopping",
+			status:          proto.Instance_RAY_STOPPING,
+			cloudInstanceId: "c-3",
+			rayNodeId:       nodeHex("r-3"),
+			nodeKind:        proto.NodeKind_WORKER,
+		}),
+		createInstance(instanceSpec{
+			id:              "worker-missing-stop-requested",
+			status:          proto.Instance_RAY_STOP_REQUESTED,
+			cloudInstanceId: "c-4",
+			rayNodeId:       nodeHex("r-4"),
+			nodeKind:        proto.NodeKind_WORKER,
+		}),
+	)
+
+	// Only worker-present is in GCS; head and the other workers are absent.
+	rayNodes := []*proto.NodeState{
+		rayNode("r-1", proto.NodeStatus_RUNNING, "c-1", "type-1"),
+	}
+	cloudInstances := map[string]autoscaler.CloudInstance{
+		"c-head": cloudInstance("c-head", "head", true, proto.NodeKind_HEAD),
+		"c-1":    cloudInstance("c-1", "type-1", true, proto.NodeKind_WORKER),
+		"c-2":    cloudInstance("c-2", "type-1", true, proto.NodeKind_WORKER),
+		"c-3":    cloudInstance("c-3", "type-1", true, proto.NodeKind_WORKER),
+		"c-4":    cloudInstance("c-4", "type-1", true, proto.NodeKind_WORKER),
+	}
+
+	e.reconcile(t, reconcileOpts{
+		rayNodes:       rayNodes,
+		cloudInstances: cloudInstances,
+	})
+
+	instances := getInstances(t, e.instanceStorage)
+	// Head node must not be transitioned even if absent from GCS snapshot.
+	assert.Equal(t, proto.Instance_RAY_RUNNING, instances["head"].Status)
+	// Present worker remains RAY_RUNNING.
+	assert.Equal(t, proto.Instance_RAY_RUNNING, instances["worker-present"].Status)
+	// Missing workers transition to RAY_STOPPED, then terminateInstances moves
+	// them to TERMINATING in the same reconcile cycle.
+	assert.Equal(t, proto.Instance_TERMINATING, instances["worker-missing-running"].Status)
+	assert.Equal(t, proto.Instance_TERMINATING, instances["worker-missing-stopping"].Status)
+	assert.Equal(t, proto.Instance_TERMINATING, instances["worker-missing-stop-requested"].Status)
+}
+
+func TestGcTerminatedInstances(t *testing.T) {
+	t.Run("DeletesExpiredTerminalAndKeepsRecentAndLiveGCS", func(t *testing.T) {
+		e := newTestEnv(t)
+		preventLaunches(t)
+		retentionS := int64(100)
+		nowS := int64(500)
+		mockTime(t, nowS*sToNs)
+		t.Setenv("RAY_AUTOSCALER_RECONCILE_TERMINATED_INSTANCE_GC_RETENTION_S", strconv.FormatInt(retentionS, 10))
+
+		addInstances(t, e.instanceStorage,
+			createInstance(instanceSpec{
+				id:          "term-old",
+				status:      proto.Instance_TERMINATED,
+				statusTimes: []statusTime{{proto.Instance_TERMINATED, (nowS - retentionS - 1) * sToNs}},
+			}),
+			createInstance(instanceSpec{
+				id:          "alloc-fail-old",
+				status:      proto.Instance_ALLOCATION_FAILED,
+				statusTimes: []statusTime{{proto.Instance_ALLOCATION_FAILED, (nowS - retentionS) * sToNs}},
+			}),
+			createInstance(instanceSpec{
+				id:          "term-recent",
+				status:      proto.Instance_TERMINATED,
+				statusTimes: []statusTime{{proto.Instance_TERMINATED, (nowS - retentionS + 1) * sToNs}},
+			}),
+			createInstance(instanceSpec{
+				id:          "term-old-still-in-gcs",
+				status:      proto.Instance_TERMINATED,
+				rayNodeId:   nodeHex("r-dead"),
+				statusTimes: []statusTime{{proto.Instance_TERMINATED, (nowS - retentionS - 50) * sToNs}},
+			}),
+		)
+
+		rayNodes := []*proto.NodeState{
+			rayNode("r-dead", proto.NodeStatus_DEAD, "", "type-1"),
+		}
+
+		e.reconcile(t, reconcileOpts{rayNodes: rayNodes})
+
+		instances := getInstances(t, e.instanceStorage)
+		assert.NotContains(t, instances, "term-old")
+		assert.NotContains(t, instances, "alloc-fail-old")
+		assert.Contains(t, instances, "term-recent")
+		assert.Contains(t, instances, "term-old-still-in-gcs")
+	})
+
+	t.Run("NegativeRetentionDisablesGC", func(t *testing.T) {
+		e := newTestEnv(t)
+		preventLaunches(t)
+		nowS := int64(500)
+		mockTime(t, nowS*sToNs)
+		t.Setenv("RAY_AUTOSCALER_RECONCILE_TERMINATED_INSTANCE_GC_RETENTION_S", "-1")
+
+		addInstances(t, e.instanceStorage,
+			createInstance(instanceSpec{
+				id:          "term-old",
+				status:      proto.Instance_TERMINATED,
+				statusTimes: []statusTime{{proto.Instance_TERMINATED, 1 * sToNs}},
+			}),
+		)
+
+		e.reconcile(t, reconcileOpts{})
+
+		instances := getInstances(t, e.instanceStorage)
+		assert.Contains(t, instances, "term-old")
+	})
 }

@@ -34,72 +34,111 @@ func genRequirementsTxt(requirementsFile string, pipPackages []string) error {
 	return nil
 }
 
-func checkRay(ctx context.Context, python string, cwd string) error {
-	cmdIndexGen := newCmdIndexGen()
+func getRayVersionAndPath(ctx context.Context, python string, cwd string, cmdIndexGen *cmdIndexGen) (string, string, error) {
+	tmpDir, err := os.MkdirTemp("", "check_ray_version_tempfile")
+	if err != nil {
+		return "", "", err
+	}
+	defer os.RemoveAll(tmpDir)
 
-	getRayVersionAndPath := func() (string, string, error) {
-		tmpDir, err := os.MkdirTemp("", "check_ray_version_tempfile")
-		if err != nil {
-			return "", "", err
-		}
-		defer os.RemoveAll(tmpDir)
-
-		rayVersionPath := filepath.Join(tmpDir, "ray_version.txt")
-		checkRayCmd := []string{
-			python,
-			"-c",
-			fmt.Sprintf(`
+	rayVersionPath := filepath.Join(tmpDir, "ray_version.txt")
+	checkRayCmd := []string{
+		python,
+		"-c",
+		fmt.Sprintf(`
 import ray
 with open(%q, "wt") as f:
     f.write(ray.__version__)
     f.write(" ")
     f.write(ray.__path__[0])
 `, rayVersionPath),
-		}
-
-		env := make(map[string]string)
-		if runtime.GOOS == "windows" {
-			for _, e := range os.Environ() {
-				parts := strings.SplitN(e, "=", 2)
-				if len(parts) == 2 {
-					env[parts[0]] = parts[1]
-				}
-			}
-		}
-
-		_, err = checkOutputCmd(ctx, checkRayCmd, cwd, env, cmdIndexGen)
-		if err != nil {
-			return "", "", err
-		}
-
-		content, err := os.ReadFile(rayVersionPath)
-		if err != nil {
-			return "", "", err
-		}
-
-		parts := strings.Fields(strings.TrimSpace(string(content)))
-		if len(parts) < 2 {
-			return "", "", fmt.Errorf("unexpected ray version output: %s", string(content))
-		}
-
-		return parts[0], parts[1], nil
 	}
 
-	version, path, err := getRayVersionAndPath()
+	env := make(map[string]string)
+	if runtime.GOOS == "windows" {
+		for _, e := range os.Environ() {
+			parts := strings.SplitN(e, "=", 2)
+			if len(parts) == 2 {
+				env[parts[0]] = parts[1]
+			}
+		}
+	}
+
+	_, err = checkOutputCmd(ctx, checkRayCmd, cwd, env, cmdIndexGen)
+	if err != nil {
+		return "", "", err
+	}
+
+	content, err := os.ReadFile(rayVersionPath)
+	if err != nil {
+		return "", "", err
+	}
+
+	parts := strings.Fields(strings.TrimSpace(string(content)))
+	if len(parts) < 2 {
+		return "", "", fmt.Errorf("unexpected ray version output: %s", string(content))
+	}
+
+	return parts[0], parts[1], nil
+}
+
+// withCheckRay mirrors Python's check_ray context manager: it records Ray's
+// version and path in python before running fn, runs fn, and verifies that the
+// Ray version in python was not overwritten by fn.
+func withCheckRay(ctx context.Context, python string, cwd string, fn func() error) error {
+	cmdIndexGen := newCmdIndexGen()
+
+	expectedVersion, expectedPath, err := getRayVersionAndPath(ctx, python, cwd, cmdIndexGen)
 	if err != nil {
 		return err
 	}
 
-	actualVersion, actualPath := version, path
-
-	if actualVersion != version {
-		return fmt.Errorf("Changing the ray version is not allowed:\n  current version: %s, expect version: %s, current path: %s, expect path: %s, Please ensure the dependencies in the runtime_env pip field do not install a different version of Ray.",
-			actualVersion, version, actualPath, path)
+	if err := fn(); err != nil {
+		return err
 	}
 
-	if actualPath != path {
+	actualVersion, actualPath, err := getRayVersionAndPath(ctx, python, cwd, cmdIndexGen)
+	if err != nil {
+		return err
+	}
+
+	if actualVersion != expectedVersion {
+		return fmt.Errorf("Changing the ray version is not allowed:\n  current version: %s, expect version: %s, current path: %s, expect path: %s, Please ensure the dependencies in the runtime_env pip field do not install a different version of Ray.",
+			actualVersion, expectedVersion, actualPath, expectedPath)
+	}
+
+	if actualPath != expectedPath {
 		log.Log.V(1).Info("Detected new Ray package with the same version at actual_path (vs system path)",
-			"actual_path", actualPath, "path", path)
+			"actual_path", actualPath, "path", expectedPath)
+	}
+
+	return nil
+}
+
+// checkRay queries the target virtualenv's Python for ray.__version__ and
+// ray.__path__[0] and compares against the expected Ray version.
+func checkRay(ctx context.Context, python string, cwd string) error {
+	cmdIndexGen := newCmdIndexGen()
+
+	actualVersion, actualPath, err := getRayVersionAndPath(ctx, python, cwd, cmdIndexGen)
+	if err != nil {
+		return err
+	}
+
+	expectedVersion := getRayVersion()
+	expectedPath := actualPath
+	if rayFile, fileErr := getRayFile(); fileErr == nil && rayFile != "" {
+		expectedPath = filepath.Dir(rayFile)
+	}
+
+	if expectedVersion != "" && actualVersion != expectedVersion {
+		return fmt.Errorf("Changing the ray version is not allowed:\n  current version: %s, expect version: %s, current path: %s, expect path: %s, Please ensure the dependencies in the runtime_env pip field do not install a different version of Ray.",
+			actualVersion, expectedVersion, actualPath, expectedPath)
+	}
+
+	if actualPath != expectedPath {
+		log.Log.V(1).Info("Detected new Ray package with the same version at actual_path (vs system path)",
+			"actual_path", actualPath, "path", expectedPath)
 	}
 
 	return nil

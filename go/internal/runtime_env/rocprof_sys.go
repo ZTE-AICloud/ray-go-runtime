@@ -130,9 +130,9 @@ func (p *RocProfSysPlugin) Create(ctx context.Context, uri string, runtimeEnv *R
 	var configMap map[string]interface{}
 	switch v := rocprofSysConfig.(type) {
 	case string:
-		configMap = rocProfSysDefaultConfig
+		configMap = cloneRocProfSysConfig(rocProfSysDefaultConfig)
 	case map[string]interface{}:
-		configMap = v
+		configMap = cloneRocProfSysConfig(v)
 	}
 
 	isValid, errMsg := p.checkRocProfSysScript(ctx, configMap)
@@ -145,13 +145,8 @@ func (p *RocProfSysPlugin) Create(ctx context.Context, uri string, runtimeEnv *R
 		return 0, fmt.Errorf("create rocprof_sys plugin: rocprof-sys profile failed to run with the following error message:\n%s", errMsg)
 	}
 
-	// Add output path to env
-	if _, ok := configMap["env"]; !ok {
-		configMap["env"] = make(map[string]interface{})
-	}
-	if envMap, ok := configMap["env"].(map[string]interface{}); ok {
-		envMap["ROCPROFSYS_OUTPUT_PATH"] = p.rocprofSysDir
-	}
+	// Add output path to env (handles both map[string]string and map[string]interface{}).
+	setRocProfSysEnvOutputPath(configMap, p.rocprofSysDir)
 
 	parsedCmd, parsedEnv := p.parseRocProfSysConfig(configMap)
 	p.rocprofSysMutex.Lock()
@@ -162,14 +157,49 @@ func (p *RocProfSysPlugin) Create(ctx context.Context, uri string, runtimeEnv *R
 	log.Log.V(1).Info("Rocprof_sys plugin created successfully",
 		"config", configMap,
 		"output_dir", p.rocprofSysDir,
-		"cmd", strings.Join(p.rocprofSysCmd, " "),
+		"cmd", strings.Join(parsedCmd, " "),
 	)
 	return 0, nil
+}
+
+func cloneRocProfSysConfig(src map[string]interface{}) map[string]interface{} {
+	dst := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func setRocProfSysEnvOutputPath(configMap map[string]interface{}, outputPath string) {
+	envCopy := make(map[string]string)
+	if envRaw, ok := configMap["env"]; ok && envRaw != nil {
+		switch envVal := envRaw.(type) {
+		case map[string]string:
+			for k, v := range envVal {
+				envCopy[k] = v
+			}
+		case map[string]interface{}:
+			for k, v := range envVal {
+				if strVal, ok := v.(string); ok {
+					envCopy[k] = strVal
+				}
+			}
+		}
+	}
+	envCopy["ROCPROFSYS_OUTPUT_PATH"] = outputPath
+	configMap["env"] = envCopy
 }
 
 func (p *RocProfSysPlugin) ModifyContext(uris []string, runtimeEnv *RuntimeEnv, context *RuntimeEnvContext) error {
 	p.rocprofSysMutex.RLock()
 	rocprofSysCmd := p.rocprofSysCmd
+	var rocprofSysEnv map[string]string
+	if len(p.rocprofSysEnv) > 0 {
+		rocprofSysEnv = make(map[string]string, len(p.rocprofSysEnv))
+		for k, v := range p.rocprofSysEnv {
+			rocprofSysEnv[k] = v
+		}
+	}
 	p.rocprofSysMutex.RUnlock()
 
 	if len(rocprofSysCmd) == 0 {
@@ -182,10 +212,15 @@ func (p *RocProfSysPlugin) ModifyContext(uris []string, runtimeEnv *RuntimeEnv, 
 		"py_executable", context.PyExecutable,
 	)
 
-	context.PyExecutable = strings.Join(rocprofSysCmd, " ") + " " + context.PyExecutable
+	context.PyExecutable = strings.Join(rocprofSysCmd, " ")
 
-	for k, v := range p.rocprofSysEnv {
-		context.EnvVars[k] = v
+	if len(rocprofSysEnv) > 0 {
+		if context.EnvVars == nil {
+			context.EnvVars = make(map[string]string, len(rocprofSysEnv))
+		}
+		for k, v := range rocprofSysEnv {
+			context.EnvVars[k] = v
+		}
 	}
 
 	return nil
@@ -198,17 +233,8 @@ func (p *RocProfSysPlugin) DeleteURI(uri string) int64 {
 func (p *RocProfSysPlugin) checkRocProfSysScript(ctx context.Context, configMap map[string]interface{}) (bool, string) {
 	testFolder := filepath.Join(p.rocprofSysDir, "test")
 
-	configCopy := make(map[string]interface{})
-	for k, v := range configMap {
-		configCopy[k] = v
-	}
-
-	if _, ok := configCopy["env"]; !ok {
-		configCopy["env"] = make(map[string]interface{})
-	}
-	if envMap, ok := configCopy["env"].(map[string]interface{}); ok {
-		envMap["ROCPROFSYS_OUTPUT_PATH"] = testFolder
-	}
+	configCopy := cloneRocProfSysConfig(configMap)
+	setRocProfSysEnvOutputPath(configCopy, testFolder)
 
 	rocprofSysCmd, rocprofSysEnv := p.parseRocProfSysConfig(configCopy)
 

@@ -1678,7 +1678,12 @@ func convertArgToFunctionArg(arg interface{}) function.FunctionArg {
 		if rv := reflect.ValueOf(ref); rv.Kind() == reflect.Ptr && rv.IsNil() {
 			panic("convertArgToFunctionArg: nil ObjectRef passed as a task argument")
 		}
-		return function.NewFunctionArgByRef(ref.ObjectID(), nil)
+		oid := ref.ObjectID()
+		var ownerAddress []byte
+		if handle, ok := tryGetHandle(); ok && handle != nil {
+			ownerAddress = resolveObjectRefOwnerAddress(oid, handle.Runtime())
+		}
+		return function.NewFunctionArgByRef(oid, ownerAddress)
 	}
 
 	// Use the global serializer from object package
@@ -1749,6 +1754,22 @@ func functionArgByValue(nativeObj *object.NativeRayObject) function.FunctionArg 
 	data := bytes.Clone(nativeObj.Data)
 	metadata := bytes.Clone(nativeObj.Metadata)
 	return function.NewFunctionArgByValue(data, metadata)
+}
+
+// resolveObjectRefOwnerAddress resolves the owner RPC address for an ObjectRef
+// passed by reference as a task argument. It queries the object store first so
+// objects owned by another worker carry their true owner, and falls back to the
+// current worker's RPC address when the store has no address.
+func resolveObjectRefOwnerAddress(oid ids.ObjectID, rt contract.Runtime) []byte {
+	if rt == nil {
+		return nil
+	}
+	if objectStore := rt.GetObjectStore(); objectStore != nil {
+		if addr, err := objectStore.GetOwnerAddress(&oid); err == nil && len(addr) > 0 {
+			return addr
+		}
+	}
+	return getCurrentWorkerRpcAddress(rt)
 }
 
 // getCurrentWorkerRpcAddress returns the worker's own RPC address as bytes. It

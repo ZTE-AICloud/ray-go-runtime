@@ -50,11 +50,17 @@ func (s *mockKV) InternalKVGet(ctx context.Context, req *proto.InternalKVGetRequ
 type mockLogAgent struct {
 	proto.UnimplementedLogServiceServer
 	fileMissing bool
+	chunks      [][]byte
 }
 
 func (s *mockLogAgent) StreamLog(req *proto.StreamLogRequest, stream proto.LogService_StreamLogServer) error {
 	if s.fileMissing {
 		return stream.SendHeader(map[string][]string{logGRPCError: {"A file is not found at: /tmp/ray/session_1/logs/" + req.LogFileName}})
+	}
+	for _, chunk := range s.chunks {
+		if err := stream.Send(&proto.StreamLogReply{Data: chunk}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -309,5 +315,73 @@ func TestRegisterHTTPIdempotent(t *testing.T) {
 	rr := serveGet(t, l, "/api/v0/logs")
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400 (neither node_id nor node_ip)", rr.Code)
+	}
+}
+
+type flushingRecorder struct {
+	*httptest.ResponseRecorder
+	flushCount int
+}
+
+func (f *flushingRecorder) Flush() {
+	f.flushCount++
+	f.ResponseRecorder.Flush()
+}
+
+func TestStreamLogFlushesEachChunk(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	agent := &mockLogAgent{
+		chunks: [][]byte{
+			[]byte("\x1b[32mchunk-1\x1b[0m\n"),
+			[]byte("chunk-2\n"),
+			[]byte("tail-no-newline"),
+		},
+	}
+	proto.RegisterLogServiceServer(srv, agent)
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Stop()
+
+	kv := &mockKV{store: map[string][]byte{
+		kvNamespaceDashboard + "\x00" + dashboardAgentAddrNodeIDPrefix + "node01": []byte(`["127.0.0.1",8265,` + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) + `]`),
+	}}
+	client, stop := startMockGCSWithAgent(t, kv, agent)
+	defer stop()
+	l := New(&head.HeadConfig{}, client)
+
+	mux := http.NewServeMux()
+	if err := l.RegisterHTTP(mux); err != nil {
+		t.Fatal(err)
+	}
+
+	// Raw streaming (filter_ansi_code=false): every received chunk is flushed.
+	rawRec := &flushingRecorder{ResponseRecorder: httptest.NewRecorder()}
+	mux.ServeHTTP(rawRec, httptest.NewRequest("GET", "/api/v0/logs/stream?node_id=node01&filename=worker.out", nil))
+	if rawRec.Code != http.StatusOK {
+		t.Fatalf("raw stream status = %d, want 200, body = %s", rawRec.Code, rawRec.Body.String())
+	}
+	if rawRec.flushCount != 3 {
+		t.Fatalf("raw stream flushCount = %d, want 3", rawRec.flushCount)
+	}
+	if !strings.Contains(rawRec.Body.String(), "chunk-1") || !strings.Contains(rawRec.Body.String(), "tail-no-newline") {
+		t.Fatalf("raw stream body = %q, missing expected chunks", rawRec.Body.String())
+	}
+
+	// ANSI-filtered streaming (filter_ansi_code=true): flushes on each newline
+	// chunk plus the trailing buffer.
+	ansiRec := &flushingRecorder{ResponseRecorder: httptest.NewRecorder()}
+	mux.ServeHTTP(ansiRec, httptest.NewRequest("GET", "/api/v0/logs/stream?node_id=node01&filename=worker.out&filter_ansi_code=true", nil))
+	if ansiRec.Code != http.StatusOK {
+		t.Fatalf("ansi stream status = %d, want 200, body = %s", ansiRec.Code, ansiRec.Body.String())
+	}
+	if ansiRec.flushCount != 3 {
+		t.Fatalf("ansi stream flushCount = %d, want 3", ansiRec.flushCount)
+	}
+	wantANSI := "chunk-1\nchunk-2\ntail-no-newline"
+	if ansiRec.Body.String() != wantANSI {
+		t.Fatalf("ansi stream body = %q, want %q", ansiRec.Body.String(), wantANSI)
 	}
 }

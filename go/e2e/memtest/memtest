@@ -1,0 +1,447 @@
+#!/bin/bash
+# Unified entry for the Go runtime memory benchmark suite.
+#
+# Phases:
+#   precheck         verify cluster reachability, topology, and raylet presence
+#   collect-worker   one implementation/repeat of the worker-node benchmark
+#   collect-head     one implementation/repeat of the head/timeline benchmark
+#   aggregate        fold raw samples into summaries and timeline data
+#   gates            run the worker and head validity gates
+#   compare          compare this batch against an earlier batch
+#   figures          render the standard figure set
+#   report-table     render the report tables from the aggregate
+#   report           assemble a functional or memory report (--kind, --lang en|zh)
+#   archive          write the provenance file for this batch
+#
+# Common flags:
+#   --batch ID             campaign batch id, names the evidence directory (required)
+#   --outdir DIR           root output directory                      (required)
+#   --kubeconfig PATH      kubeconfig for the target cluster     (cluster phases)
+#   --namespace NS         namespace                                (cluster phases)
+#   --cr-py PATH           RayCluster manifest, Python build      (cluster phases)
+#   --cr-go PATH           RayCluster manifest, Go build          (cluster phases)
+#   --kubectl-server URL   kubectl --server override, e.g. a tunnel    (optional)
+#   --impl py|go           build to collect                        (collect phases)
+#   --repeat N             repeat index within the implementation   (collect phases)
+#   --target worker|head   sampled container for collect-head      (default: head)
+#   --profiles N           chained load profiles in one window     (default: 1)
+#   --probe                also run the raylet forensics probe on collect-head
+#   --head-node NAME       expected head node for the node-pin gate     (gates)
+#   --container-limit-bytes N   head container limit for the peak gate (gates)
+#   --require-head         fail gates when no head evidence exists        (gates)
+#   --tags A,B             run tags for the head gate, default derived (gates)
+#   --against ID           earlier batch to compare against        (compare)
+#   Experiment parameters (defaults are the validated protocol shape; a flag
+#   a phase does not consume is rejected with exit 2, never silently ignored):
+#   --num-heads N (1) --num-workers N (1) --num-tasks N (10)
+#   --load-seconds S (75) --load-iterations N (50000) --calc-cpus C (0.25)
+#   --startup-window S (30) --steady-window S (300) --idle-lead S (60)
+#   --load-duration S (360) --timeline-total S (480) --sample-interval S (1)
+#   --sample-duration S (60) --load-tasks N (8) --settle-age S (120)
+#   --post-delay S (30)
+#   --cluster-name-py N (memtest-py) --cluster-name-go N (memtest-go)
+#   --pod-label L (memtest-arm) --pod-python PATH (/opt/python/bin/python3)
+#   --crd-group G         RayCluster CRD group, collect-worker        (default: ray.io)
+#   --dry-run              print the command sequence, touch nothing
+#
+# Exit codes: 0 pass, 1 gate or collection failure, 2 usage or environment
+# error. Every run prints its effective parameters; collection phases write
+# per-run parameter files that the archive phase folds into provenance.
+set -u
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+usage_exit() { sed -n '/^# Phases:/,/^# Exit codes:/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+SUB="${1:-}"
+[ $# -gt 0 ] && shift
+case "$SUB" in
+  precheck|collect-worker|collect-head|aggregate|gates|compare|figures|report-table|report|archive) ;;
+  -h|--help|"") usage_exit ;;
+  *) echo "unknown phase: $SUB" >&2; usage_exit ;;
+esac
+
+DRY_RUN=0
+PROVIDED=()
+RESULTS_FILES=()
+KIND=""; LANG_SET="en"; OUTPUT=""; SUBJECT="Ray Go Runtime"; COMMIT_ID=""
+flag() { PROVIDED+=("$1"); }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --batch) BATCH="$2"; flag --batch; shift 2 ;;
+    --outdir) OUTDIR="$2"; flag --outdir; shift 2 ;;
+    --kubeconfig) KUBECONFIG_SET="$2"; flag --kubeconfig; shift 2 ;;
+    --namespace) NS="$2"; flag --namespace; shift 2 ;;
+    --cr-py) CR_PY="$2"; flag --cr-py; shift 2 ;;
+    --cr-go) CR_GO="$2"; flag --cr-go; shift 2 ;;
+    --kubectl-server) KC_SERVER="$2"; flag --kubectl-server; shift 2 ;;
+    --impl) IMPL="$2"; flag --impl; shift 2 ;;
+    --repeat) REPEAT="$2"; flag --repeat; shift 2 ;;
+    --target) TARGET="$2"; flag --target; shift 2 ;;
+    --profiles) PROFILES="$2"; flag --profiles; shift 2 ;;
+    --probe) PROBE=1; flag --probe; shift ;;
+    --head-node) HEAD_NODE="$2"; flag --head-node; shift 2 ;;
+    --container-limit-bytes) CONTAINER_LIMIT="$2"; flag --container-limit-bytes; shift 2 ;;
+    --require-head) REQUIRE_HEAD=1; flag --require-head; shift ;;
+    --tags) TAGS="$2"; flag --tags; shift 2 ;;
+    --against) AGAINST="$2"; flag --against; shift 2 ;;
+    --num-heads) NUM_HEADS="$2"; flag --num-heads; shift 2 ;;
+    --num-workers) NUM_WORKERS="$2"; flag --num-workers; shift 2 ;;
+    --num-tasks) NUM_TASKS="$2"; flag --num-tasks; shift 2 ;;
+    --load-seconds) LOAD_SECONDS="$2"; flag --load-seconds; shift 2 ;;
+    --load-iterations) LOAD_ITERATIONS="$2"; flag --load-iterations; shift 2 ;;
+    --calc-cpus) CALC_CPUS="$2"; flag --calc-cpus; shift 2 ;;
+    --startup-window) STARTUP_WINDOW="$2"; flag --startup-window; shift 2 ;;
+    --steady-window) STEADY_WINDOW="$2"; flag --steady-window; shift 2 ;;
+    --idle-lead) IDLE_LEAD="$2"; flag --idle-lead; shift 2 ;;
+    --load-duration) LOAD_DURATION="$2"; flag --load-duration; shift 2 ;;
+    --timeline-total) TIMELINE_TOTAL="$2"; flag --timeline-total; shift 2 ;;
+    --sample-interval) SAMPLE_INTERVAL="$2"; flag --sample-interval; shift 2 ;;
+    --sample-duration) SAMPLE_DURATION="$2"; flag --sample-duration; shift 2 ;;
+    --load-tasks) LOAD_TASKS="$2"; flag --load-tasks; shift 2 ;;
+    --settle-age) SETTLE_AGE="$2"; flag --settle-age; shift 2 ;;
+    --post-delay) POST_DELAY="$2"; flag --post-delay; shift 2 ;;
+    --cluster-name-py) CN_PY="$2"; flag --cluster-name-py; shift 2 ;;
+    --cluster-name-go) CN_GO="$2"; flag --cluster-name-go; shift 2 ;;
+    --pod-label) POD_LABEL="$2"; flag --pod-label; shift 2 ;;
+    --crd-group) CRD_GROUP="$2"; flag --crd-group; shift 2 ;;
+    --pod-python) POD_PYTHON="$2"; flag --pod-python; shift 2 ;;
+    --kind) KIND="$2"; flag --kind; shift 2 ;;
+    --lang) LANG_SET="$2"; flag --lang; shift 2 ;;
+    --results) RESULTS_FILES+=("$2"); flag --results; shift 2 ;;
+    --output) OUTPUT="$2"; flag --output; shift 2 ;;
+    --subject) SUBJECT="$2"; flag --subject; shift 2 ;;
+    --commit) COMMIT_ID="$2"; flag --commit; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    *) echo "unknown flag: $1" >&2; usage_exit ;;
+  esac
+done
+
+: "${NUM_HEADS:=1}" "${NUM_WORKERS:=1}" "${NUM_TASKS:=10}"
+: "${LOAD_SECONDS:=75}" "${LOAD_ITERATIONS:=50000}" "${CALC_CPUS:=0.25}"
+: "${STARTUP_WINDOW:=30}" "${STEADY_WINDOW:=300}" "${IDLE_LEAD:=60}"
+: "${LOAD_DURATION:=360}" "${TIMELINE_TOTAL:=480}" "${SAMPLE_INTERVAL:=1}"
+: "${SAMPLE_DURATION:=60}" "${LOAD_TASKS:=8}" "${SETTLE_AGE:=120}"
+: "${POST_DELAY:=30}" "${CN_PY:=memtest-py}" "${CN_GO:=memtest-go}"
+: "${POD_LABEL:=memtest-arm}" "${POD_PYTHON:=/opt/python/bin/python3}" "${CRD_GROUP:=ray.io}"
+: "${TARGET:=head}" "${PROFILES:=1}" "${PROBE:=0}" "${REQUIRE_HEAD:=0}"
+IMPL="${IMPL:-}"; REPEAT="${REPEAT:-}"; HEAD_NODE="${HEAD_NODE:-}"
+TAGS="${TAGS:-}"; AGAINST="${AGAINST:-}"; KC_SERVER="${KC_SERVER:-}"
+CONTAINER_LIMIT="${CONTAINER_LIMIT:-}"
+
+# A flag the phase does not consume is a usage error: silently ignoring it and
+# then echoing it as "effective" is how a campaign gets misattributed.
+case "$SUB" in
+  precheck)
+    allowed_flags="--batch --outdir --kubeconfig --namespace --cr-py --cr-go --kubectl-server --num-heads --num-workers --cluster-name-py --cluster-name-go --pod-label --pod-python --dry-run" ;;
+  collect-worker)
+    allowed_flags="--batch --outdir --kubeconfig --namespace --cr-py --cr-go --kubectl-server --impl --repeat --num-tasks --load-seconds --load-iterations --startup-window --steady-window --post-delay --sample-interval --sample-duration --cluster-name-py --cluster-name-go --pod-label --pod-python --crd-group --dry-run" ;;
+  collect-head)
+    allowed_flags="--batch --outdir --kubeconfig --namespace --cr-py --cr-go --kubectl-server --impl --repeat --target --profiles --probe --idle-lead --load-duration --timeline-total --load-tasks --calc-cpus --settle-age --sample-interval --cluster-name-py --cluster-name-go --pod-label --pod-python --dry-run" ;;
+  aggregate)
+    allowed_flags="--batch --outdir --dry-run" ;;
+  gates)
+    allowed_flags="--batch --outdir --head-node --container-limit-bytes --require-head --tags --timeline-total --load-duration --sample-duration --dry-run" ;;
+  compare)
+    allowed_flags="--batch --outdir --against --dry-run" ;;
+  figures)
+    allowed_flags="--batch --outdir --dry-run" ;;
+  report-table)
+    allowed_flags="--batch --outdir --dry-run" ;;
+  report)
+    allowed_flags="--batch --outdir --kind --lang --results --output --subject --commit --dry-run" ;;
+  archive)
+    allowed_flags="--batch --outdir --dry-run" ;;
+esac
+for f in "${PROVIDED[@]}"; do
+  case " $allowed_flags " in
+    *" $f "*) ;;
+    *) echo "flag not used by phase $SUB: $f" >&2; exit 2 ;;
+  esac
+done
+
+# Required-flag validation, phase-aware.
+CLUSTER_PHASES=" precheck collect-worker collect-head "
+needs_cluster=0
+case "$CLUSTER_PHASES" in *" $SUB "*) needs_cluster=1 ;; esac
+for req in "BATCH:--batch" "OUTDIR:--outdir"; do
+  var="${req%%:*}"; flag_name="${req##*:}"
+  eval "val=\${$var:-}"
+  [ -n "$val" ] || { echo "missing required flag: $flag_name" >&2; exit 2; }
+done
+if [ "$needs_cluster" -eq 1 ]; then
+  for req in "KUBECONFIG_SET:--kubeconfig" "NS:--namespace" "CR_PY:--cr-py" "CR_GO:--cr-go"; do
+    var="${req%%:*}"; flag_name="${req##*:}"
+    eval "val=\${$var:-}"
+    [ -n "$val" ] || { echo "missing required flag: $flag_name" >&2; exit 2; }
+  done
+fi
+case "$SUB" in
+  collect-worker|collect-head)
+    [ -n "$IMPL" ] || { echo "missing required flag: --impl" >&2; exit 2; }
+    [ -n "$REPEAT" ] || { echo "missing required flag: --repeat" >&2; exit 2; } ;;
+esac
+# Cluster-contract variables may stay empty for non-cluster phases.
+: "${KUBECONFIG_SET:=}" "${NS:=}" "${CR_PY:=}" "${CR_GO:=}"
+
+case "$SUB" in
+  report)
+    [ -n "$KIND" ] || { echo "missing required flag: --kind" >&2; exit 2; }
+    case "$KIND" in functional|memory) ;; *) echo "--kind must be functional or memory" >&2; exit 2 ;; esac
+    case "$LANG_SET" in en|zh) ;; *) echo "--lang must be en or zh" >&2; exit 2 ;; esac ;;
+esac
+EVID="$OUTDIR/evidence-$BATCH"
+PLAN() { [ "$DRY_RUN" -eq 1 ] && echo "PLAN: $*"; }
+PY() {
+  if [ "$DRY_RUN" -eq 1 ]; then echo "PLAN: python3 $*"; return 0; fi
+  python3 "$@"
+}
+
+effective_params() {
+  cat <<EOF
+batch=$BATCH
+phase=$SUB
+impl=${IMPL:-none}
+repeat=${REPEAT:-none}
+target=$TARGET
+num_heads=$NUM_HEADS
+num_workers=$NUM_WORKERS
+num_tasks=$NUM_TASKS
+load_seconds=$LOAD_SECONDS
+load_iterations=$LOAD_ITERATIONS
+calc_cpus=$CALC_CPUS
+startup_window=$STARTUP_WINDOW
+steady_window=$STEADY_WINDOW
+idle_lead=$IDLE_LEAD
+load_duration=$LOAD_DURATION
+timeline_total=$TIMELINE_TOTAL
+sample_interval=$SAMPLE_INTERVAL
+sample_duration=$SAMPLE_DURATION
+load_tasks=$LOAD_TASKS
+settle_age=$SETTLE_AGE
+post_delay=$POST_DELAY
+profiles=$PROFILES
+cluster_name_py=$CN_PY
+cluster_name_go=$CN_GO
+pod_label=$POD_LABEL
+crd_group=$CRD_GROUP
+pod_python=$POD_PYTHON
+EOF
+}
+
+KC="kubectl"
+[ -n "$KC_SERVER" ] && KC="$KC --server=$KC_SERVER --insecure-skip-tls-verify"
+DRY_FLAG=()
+[ "$DRY_RUN" -eq 1 ] && DRY_FLAG=(--dry-run)
+CLUSTER_FLAGS=(--kubeconfig "$KUBECONFIG_SET" --namespace "$NS"
+               --cr-py "$CR_PY" --cr-go "$CR_GO"
+               --cluster-name-py "$CN_PY" --cluster-name-go "$CN_GO"
+               --pod-label "$POD_LABEL" --pod-python "$POD_PYTHON")
+[ -n "$KC_SERVER" ] && CLUSTER_FLAGS+=(--kubectl-server "$KC_SERVER")
+WORKER_FLAGS=(--num-tasks "$NUM_TASKS" --load-seconds "$LOAD_SECONDS"
+              --load-iterations "$LOAD_ITERATIONS"
+              --startup-window "$STARTUP_WINDOW" --steady-window "$STEADY_WINDOW"
+              --sample-interval "$SAMPLE_INTERVAL" --sample-duration "$SAMPLE_DURATION"
+              --post-delay "$POST_DELAY" --crd-group "$CRD_GROUP")
+HEAD_FLAGS=(--load-duration "$LOAD_DURATION" --timeline-total "$TIMELINE_TOTAL"
+            --idle-lead "$IDLE_LEAD" --load-tasks "$LOAD_TASKS"
+            --calc-cpus "$CALC_CPUS" --settle-age "$SETTLE_AGE"
+            --profiles "$PROFILES" --sample-interval "$SAMPLE_INTERVAL")
+[ "$PROBE" -eq 1 ] && HEAD_FLAGS+=(--probe)
+
+log() { echo "[memtest $(date +%H:%M:%S)] $*"; }
+
+case "$SUB" in
+  precheck)
+    effective_params | sed 's/^/effective: /'
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "PLAN: $KC get pods -l ray.io/node-type=head,$POD_LABEL -n $NS -o name --field-selector=status.phase=Running"
+      echo "PLAN: $KC get pods -l ray.io/node-type=worker,$POD_LABEL -n $NS -o name --field-selector=status.phase=Running"
+      echo "PLAN: $KC exec <head-pod> -c ray-head -- sh -c ps -e -o comm="
+      exit 0
+    fi
+    export KUBECONFIG="$KUBECONFIG_SET"
+    # Count Running pods: a Pending or CrashLoopBackOff pod must not satisfy
+    # the topology expectation.
+    HEADS=$($KC get pods -l "ray.io/node-type=head,$POD_LABEL" -n "$NS" \
+            --field-selector=status.phase=Running -o name 2>/dev/null | grep -c . || true)
+    WORKERS=$($KC get pods -l "ray.io/node-type=worker,$POD_LABEL" -n "$NS" \
+              --field-selector=status.phase=Running -o name 2>/dev/null | grep -c . || true)
+    log "topology: heads=$HEADS/$NUM_HEADS workers=$WORKERS/$NUM_WORKERS"
+    FAIL=0
+    [ "$HEADS" = "$NUM_HEADS" ] || { echo "head count mismatch: expected $NUM_HEADS, found $HEADS"; FAIL=1; }
+    [ "$WORKERS" = "$NUM_WORKERS" ] || { echo "worker count mismatch: expected $NUM_WORKERS, found $WORKERS"; FAIL=1; }
+    if [ "$FAIL" -eq 1 ]; then exit 1; fi
+    HPOD=$($KC get pods -l "ray.io/node-type=head,$POD_LABEL" -n "$NS" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    RAYLET=0
+    for _ in $(seq 1 60); do
+      if $KC exec -n "$NS" "$HPOD" -c ray-head -- sh -c 'ps -e -o comm=' 2>/dev/null | grep -qx raylet; then
+        RAYLET=1
+        break
+      fi
+      sleep 2
+    done
+    [ "$RAYLET" = "1" ] || { echo "raylet not present in head pod $HPOD within 120s"; exit 1; }
+    log "raylet present in $HPOD"
+    mkdir -p "$EVID/mem"
+    {
+      echo "precheck=passed heads=$HEADS workers=$WORKERS raylet=yes"
+      date -u +%Y-%m-%dT%H:%M:%SZ
+    } > "$EVID/mem/precheck.txt"
+    exit 0
+    ;;
+
+  collect-worker)
+    effective_params | sed 's/^/effective: /'
+    exec "$DIR/collect_worker.sh" --impl "$IMPL" --repeat "$REPEAT" \
+      "${CLUSTER_FLAGS[@]}" --outdir "$EVID/mem/raw" \
+      "${WORKER_FLAGS[@]}" \
+      "${DRY_FLAG[@]}"
+    ;;
+
+  collect-head)
+    effective_params | sed 's/^/effective: /'
+    exec "$DIR/collect_head.sh" --impl "$IMPL" --repeat "$REPEAT" --target "$TARGET" \
+      "${CLUSTER_FLAGS[@]}" --outdir "$EVID/mem/stress" \
+      "${HEAD_FLAGS[@]}" \
+      "${DRY_FLAG[@]}"
+    ;;
+
+  aggregate)
+    effective_params | sed 's/^/effective: /'
+    PLAN mkdir -p "$EVID/mem"
+    [ "$DRY_RUN" -eq 0 ] && mkdir -p "$EVID/mem"
+    PY "$DIR/tools/mem_aggregate.py" --raw-dir "$EVID/mem/raw" --out-prefix "$EVID/mem/agg"
+    RC=$?
+    [ "$RC" -eq 2 ] && exit 2
+    [ "$RC" -ne 0 ] && exit 1
+    if [ -d "$EVID/mem/stress" ] && ls "$EVID/mem/stress"/*-timeline.csv >/dev/null 2>&1; then
+      PY "$DIR/tools/mem_totals.py" --dir "$EVID/mem/stress" || exit 1
+      PY "$DIR/tools/mem_timeline.py" --stress-dir "$EVID/mem/stress" --out-dir "$EVID/mem/stress" || exit 1
+    else
+      log "no stress timeline evidence; totals and timeline skipped (worker-only batch)"
+    fi
+    exit 0
+    ;;
+
+  gates)
+    effective_params | sed 's/^/effective: /'
+    RC=0
+    if [ -f "$EVID/mem/precheck.txt" ]; then
+      grep -q "precheck=passed" "$EVID/mem/precheck.txt" \
+        || { echo "precheck artifact records a failed precheck"; RC=1; }
+    else
+      log "no precheck artifact; G1 precheck component unverified"
+    fi
+    MIN_LOAD_SAMPLES=$((SAMPLE_DURATION * 8 / 10))
+    PY "$DIR/tools/mem_gates.py" --evidence "$EVID/mem" \
+      --min-load-samples "$MIN_LOAD_SAMPLES" --max-drift-kb-min 0.5
+    MEM_RC=$?
+    [ "$MEM_RC" -eq 2 ] && exit 2
+    [ "$MEM_RC" -ne 0 ] && RC=1
+    HEAD_CLAIMED=0
+    if [ -f "$EVID/mem/stress/collected.txt" ]; then
+      grep -q "target=head" "$EVID/mem/stress/collected.txt" && HEAD_CLAIMED=1
+    fi
+    if [ -z "$TAGS" ] && [ -d "$EVID/mem/stress" ]; then
+      TAGS=$(cd "$EVID/mem/stress" && for f in head-*-timeline.csv; do
+              [ -f "$f" ] && echo "${f%-timeline.csv}"
+            done | paste -sd, -)
+    fi
+    if [ -n "$TAGS" ]; then
+      MIN_SAMPLES=$((TIMELINE_TOTAL * 98 / 100))
+      MIN_LOAD_S=$((LOAD_DURATION - 5))
+      HEAD_GATE_FLAGS=(--dir "$EVID/mem/stress" --tags "$TAGS"
+                       --min-samples "$MIN_SAMPLES" --min-load-s "$MIN_LOAD_S")
+      [ -n "$HEAD_NODE" ] && HEAD_GATE_FLAGS+=(--head-node "$HEAD_NODE")
+      [ -n "$CONTAINER_LIMIT" ] && \
+        HEAD_GATE_FLAGS+=(--container-limit-bytes "$CONTAINER_LIMIT")
+      PY "$DIR/tools/head_gates.py" "${HEAD_GATE_FLAGS[@]}"
+      HEAD_RC=$?
+      [ "$HEAD_RC" -eq 2 ] && exit 2
+      [ "$HEAD_RC" -ne 0 ] && RC=1
+    elif [ "$HEAD_CLAIMED" -eq 1 ]; then
+      echo "head rounds were collected (collected.txt) but no head timeline evidence exists"
+      RC=1
+    elif [ "$REQUIRE_HEAD" -eq 1 ]; then
+      echo "no head evidence and --require-head was given"
+      RC=1
+    else
+      log "no head timeline evidence; head gate skipped (worker-only batch)"
+    fi
+    exit "$RC"
+    ;;
+
+  compare)
+    [ -n "$AGAINST" ] || { echo "missing required flag: --against" >&2; exit 2; }
+    effective_params | sed 's/^/effective: /'
+    PY "$DIR/tools/mem_compare_builds.py" \
+      --base "$OUTDIR/evidence-$AGAINST/mem/stress" \
+      --base-label "batch:$AGAINST" \
+      --new "$EVID/mem/stress" --new-label "batch:$BATCH" \
+      --out-dir "$OUTDIR/compare-$BATCH-vs-$AGAINST" || exit 1
+    exit 0
+    ;;
+
+  figures)
+    effective_params | sed 's/^/effective: /'
+    PY "$DIR/tools/mem_report_figures.py" --mem-dir "$EVID/mem" \
+      --head-dir "$EVID/mem/stress" --out-dir "$OUTDIR/figures-$BATCH" || exit 1
+    exit 0
+    ;;
+
+  report-table)
+    effective_params | sed 's/^/effective: /'
+    PY "$DIR/tools/mem_report_table.py" --aggregate "$EVID/mem/agg-aggregate.csv" \
+      --out-prefix "$EVID/mem/table" || exit 1
+    exit 0
+    ;;
+
+  report)
+    OUT_FILE="${OUTPUT:-$OUTDIR/report-$BATCH-$KIND.$LANG_SET.md}"
+    REPORT_ARGS=(--kind "$KIND" --lang "$LANG_SET" --subject "$SUBJECT" --batch "$BATCH" --output "$OUT_FILE")
+    [ -n "$COMMIT_ID" ] && REPORT_ARGS+=(--commit "$COMMIT_ID")
+    [ -d "$OUTDIR/figures-$BATCH" ] && REPORT_ARGS+=(--figures-dir "$OUTDIR/figures-$BATCH")
+    if [ "$KIND" = "functional" ]; then
+      for f in ${RESULTS_FILES[@]+"${RESULTS_FILES[@]}"}; do REPORT_ARGS+=(--results "$f"); done
+    else
+      REPORT_ARGS+=(--aggregate "$EVID/mem/agg-aggregate.csv" --checks "$EVID/mem/agg-checks.csv")
+    fi
+    PY "$DIR/tools/mem_report_render.py" "${REPORT_ARGS[@]}" || exit $?
+    exit 0
+    ;;
+
+  archive)
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "PLAN: write $OUTDIR/provenance-$BATCH.txt"
+      effective_params
+      exit 0
+    fi
+    mkdir -p "$OUTDIR"
+    {
+      echo "archived_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      echo "suite_dir=$DIR"
+      if git -C "$DIR" rev-parse HEAD >/dev/null 2>&1; then
+        echo "commit=$(git -C "$DIR" rev-parse HEAD)"
+      fi
+      # Per-run parameter files written by the collection phases are the
+      # provenance of record; the effective block below is only this call.
+      for params in "$EVID"/mem/raw/params-*.txt "$EVID"/mem/stress/params-*.txt; do
+        [ -f "$params" ] || continue
+        echo "--- $params"
+        cat "$params"
+      done
+      for image in "$EVID"/mem/stress/image-*.txt; do
+        [ -f "$image" ] || continue
+        tag=$(basename "$image" .txt)
+        tag="${tag#image-}"
+        echo "image_${tag//-/_}=$(cat "$image")"
+      done
+      if [ -f "$EVID/mem/precheck.txt" ]; then
+        echo "--- precheck"
+        cat "$EVID/mem/precheck.txt"
+      fi
+    } > "$OUTDIR/provenance-$BATCH.txt"
+    log "wrote $OUTDIR/provenance-$BATCH.txt"
+    exit 0
+    ;;
+esac

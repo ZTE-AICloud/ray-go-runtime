@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -235,5 +236,53 @@ func TestMetricsExportHost(t *testing.T) {
 	}
 	if got := metricsExportHost(agent.Config{NodeIP: "10.0.0.7"}); got != "" {
 		t.Errorf("metricsExportHost(10.0.0.7) = %q, want the empty all-interface host", got)
+	}
+}
+
+func TestStatsExporterMetricsAuth(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	exp := NewStatsExporter(prometheus.NewRegistry())
+	if err := exp.Start(ctx, "127.0.0.1", 0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer exp.Close()
+
+	t.Setenv("RAY_AUTH_MODE", "token")
+	t.Setenv("RAY_AUTH_TOKEN", "reporter-secret")
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "")
+
+	// Missing token -> 401.
+	rec := httptest.NewRecorder()
+	exp.server.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token = %d, want 401", rec.Code)
+	}
+
+	// Invalid token -> 403.
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	exp.server.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("invalid token = %d, want 403", rec.Code)
+	}
+
+	// Valid token -> 200.
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer reporter-secret")
+	rec = httptest.NewRecorder()
+	exp.server.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid token = %d, want 200", rec.Code)
+	}
+
+	// Skip metrics -> 200 without token.
+	t.Setenv("RAY_AUTH_SKIP_METRICS", "1")
+	rec = httptest.NewRecorder()
+	exp.server.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("skip metrics = %d, want 200", rec.Code)
 	}
 }

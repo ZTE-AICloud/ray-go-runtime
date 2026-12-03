@@ -19,11 +19,13 @@ package cgo
 
 /*
 #include <stdlib.h>
+#include "src/ray/core_worker/lib/go/native_task_submitter.h"
 */
 import "C"
 import (
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ray-project/ray/go/pkg/ids"
 	"github.com/ray-project/ray/go/pkg/runtime/function"
@@ -128,9 +130,9 @@ func TestConvertTaskOptionsToC(t *testing.T) {
 		assert.NotNil(t, result)
 		assert.NotNil(t, result.resources, "Resources should be set")
 		resourcesStr := C.GoString(result.resources)
-		assert.Contains(t, resourcesStr, "CPU:2.0", "CPU resource should be present")
-		assert.Contains(t, resourcesStr, "GPU:1.0", "GPU resource should be present")
-		assert.Contains(t, resourcesStr, "TPU:4.0", "TPU resource should be present")
+		assert.Contains(t, resourcesStr, "CPU:2", "CPU resource should be present")
+		assert.Contains(t, resourcesStr, "GPU:1", "GPU resource should be present")
+		assert.Contains(t, resourcesStr, "TPU:4", "TPU resource should be present")
 		freeTaskOptions(result)
 	})
 
@@ -197,8 +199,8 @@ func TestConvertTaskOptionsToC(t *testing.T) {
 
 		assert.NotNil(t, result.resources)
 		resourcesStr := C.GoString(result.resources)
-		assert.Contains(t, resourcesStr, "CPU:4.0")
-		assert.Contains(t, resourcesStr, "GPU:1.0")
+		assert.Contains(t, resourcesStr, "CPU:4")
+		assert.Contains(t, resourcesStr, "GPU:1")
 
 		assert.NotNil(t, result.runtime_env)
 		assert.Equal(t, `{"pip": ["numpy"]}`, C.GoString(result.runtime_env))
@@ -281,5 +283,51 @@ func TestWithResources(t *testing.T) {
 		optionFunc(opts)
 
 		assert.Nil(t, opts.Resources)
+	})
+}
+
+type emptyDescriptor struct{}
+
+func (emptyDescriptor) ToList() []string               { return nil }
+func (emptyDescriptor) GetLanguage() function.Language { return function.LanguageGo }
+func (emptyDescriptor) Hash() int                      { return 0 }
+
+func TestNativeTaskSubmitter_PropagatesCGOErrors(t *testing.T) {
+	s := NewNativeTaskSubmitter(nil)
+
+	t.Run("SubmitTaskEmptyDescriptor", func(t *testing.T) {
+		idsOut, err := s.SubmitTask(emptyDescriptor{}, nil, 1, nil)
+		assert.Nil(t, idsOut)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "empty function descriptor")
+	})
+
+	t.Run("CreateActorEmptyDescriptor", func(t *testing.T) {
+		actorID, err := s.CreateActor(emptyDescriptor{}, nil, nil)
+		assert.True(t, actorID.IsNil())
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "empty function descriptor")
+	})
+
+	t.Run("SubmitActorTaskEmptyDescriptor", func(t *testing.T) {
+		actorID := newTestActorID(t, "11111111111111111111111111111111")
+		idsOut, err := s.SubmitActorTask(actorID, emptyDescriptor{}, nil, 1, nil)
+		assert.Nil(t, idsOut)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "empty function descriptor")
+	})
+
+	t.Run("GetActorInvalidArgsInitializesAndPopulatesErrorOut", func(t *testing.T) {
+		var actorIDOut *C.CByteArray
+		var errOut *C.char
+		rc := C.CNativeTaskSubmitter_GetActor(nil, nil, &actorIDOut, &errOut)
+		assert.Equal(t, C.int(0), rc)
+		assert.Nil(t, actorIDOut)
+		assert.NotNil(t, errOut)
+		if errOut != nil {
+			msg := C.GoString(errOut)
+			C.free(unsafe.Pointer(errOut))
+			assert.Contains(t, msg, "invalid arguments")
+		}
 	})
 }

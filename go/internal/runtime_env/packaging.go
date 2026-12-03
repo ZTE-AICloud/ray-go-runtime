@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -465,8 +466,11 @@ func DownloadAndUnpackPackage(
 	}
 
 	downloadPackage := true
-	if _, err := os.Stat(localDir); err == nil && !overwrite {
-		return "", fmt.Errorf("directory '%s' already exists and overwrite is not enabled", localDir)
+	if info, err := os.Stat(localDir); err == nil && !overwrite {
+		if !info.IsDir() {
+			return "", fmt.Errorf("local path '%s' already exists and is not a directory", localDir)
+		}
+		downloadPackage = false
 	} else if err == nil {
 		log.Log.Info("Removing existing directory", "local_dir", localDir, "pkg_file", pkgFile)
 		os.RemoveAll(localDir)
@@ -576,6 +580,9 @@ func UnzipPackage(
 	defer reader.Close()
 
 	for _, member := range reader.File {
+		if member.Name == "" {
+			continue
+		}
 		memberPath := filepath.Join(extendedTargetDir, member.Name)
 		memberPath = _toExtendedLengthPath(memberPath)
 
@@ -702,37 +709,40 @@ func DeletePackage(ctx context.Context, pkgURI string, baseDirectory string) (bo
 	return deleted, nil
 }
 
-// InstallWheelPackage installs a wheel package.
+// InstallWheelPackage installs a wheel package into targetDir and deletes the
+// local wheel file afterward.
 func InstallWheelPackage(
 	ctx context.Context,
 	wheelURI string,
 	targetDir string,
 ) error {
-	// Build the pip install command.
-	pipInstallCmd := []string{"pip", "install", wheelURI, "--target=" + targetDir}
+	var pipInstallCmd []string
+	if pythonBin, err := getPythonExecutable(); err == nil && pythonBin != "" {
+		pipInstallCmd = []string{pythonBin, "-m", "pip", "install", wheelURI, "--target=" + targetDir}
+	} else {
+		pipInstallCmd = []string{"pip", "install", wheelURI, "--target=" + targetDir}
+	}
 
 	log.Log.Info("Running py_modules wheel install command", "command", strings.Join(pipInstallCmd, " "))
 
-	// Running the command via conda_utils.go exec_cmd_stream_to_logger is not
-	// implemented yet, so the exit code defaults to success.
-	exitCode := 0
-	var output string
-
-	// Clean up the wheel file.
-	wheelURIPath := wheelURI
-	if info, err := os.Stat(wheelURIPath); err == nil {
-		if info.IsDir() {
-			os.RemoveAll(wheelURIPath)
-		} else {
-			os.Remove(wheelURIPath)
+	// Always clean up the local wheel file after installation.
+	defer func() {
+		if info, err := os.Stat(wheelURI); err == nil {
+			if info.IsDir() {
+				os.RemoveAll(wheelURI)
+			} else {
+				os.Remove(wheelURI)
+			}
 		}
-	}
+	}()
 
-	if exitCode != 0 {
-		if info, err := os.Stat(targetDir); err == nil && info.IsDir() {
+	cmd := exec.CommandContext(ctx, pipInstallCmd[0], pipInstallCmd[1:]...)
+	outputBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		if info, statErr := os.Stat(targetDir); statErr == nil && info.IsDir() {
 			os.RemoveAll(targetDir)
 		}
-		return fmt.Errorf("failed to install py_modules wheel %s to %s:\n%s", wheelURI, targetDir, output)
+		return fmt.Errorf("failed to install py_modules wheel %s to %s: %w\n%s", wheelURI, targetDir, err, string(outputBytes))
 	}
 
 	return nil

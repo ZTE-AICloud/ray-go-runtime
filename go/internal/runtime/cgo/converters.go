@@ -26,8 +26,8 @@ package cgo
 */
 import "C"
 import (
-	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -75,8 +75,9 @@ func ConvertFunctionArgToC(arg function.FunctionArg) C.CFunctionArg {
 	return cArg
 }
 
-// ResourcesToString converts resources map to string format "CPU:2.0,GPU:1.0".
-// Keys are sorted for deterministic output.
+// ResourcesToString converts resources map to string format "CPU:2,GPU:0.25".
+// Keys are sorted for deterministic output and float64 values keep full precision
+// so fractional resources such as 0.25 or 0.01 are not truncated.
 // This is a shared utility function used by multiple packages.
 func ResourcesToString(resources map[string]float64) string {
 	if len(resources) == 0 {
@@ -95,8 +96,9 @@ func ResourcesToString(resources map[string]float64) string {
 		if i > 0 {
 			builder.WriteString(",")
 		}
-		// Format with one decimal place for consistency
-		builder.WriteString(fmt.Sprintf("%s:%.1f", key, resources[key]))
+		builder.WriteString(key)
+		builder.WriteString(":")
+		builder.WriteString(strconv.FormatFloat(resources[key], 'g', -1, 64))
 	}
 	return builder.String()
 }

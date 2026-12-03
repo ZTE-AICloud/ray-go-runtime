@@ -328,7 +328,7 @@ func TestInitCloudInstanceProvider_Unsupported(t *testing.T) {
 func TestInitInstanceManager(t *testing.T) {
 	instanceManager, cloudResourceMonitor, rayStopper, rayInstaller := initInstanceManager(
 		"test-session", &fakeCloudProvider{}, newFakeGcsReply(1),
-		newProviderConfigConfig("readonly"), make(chan error, ErrorQueueCapacity), make(chan error, ErrorQueueCapacity))
+		newProviderConfigConfig("readonly"), make(chan error, ErrorQueueCapacity), make(chan error, ErrorQueueCapacity), nil)
 
 	assert.NotNil(t, instanceManager)
 	assert.NotNil(t, cloudResourceMonitor)
@@ -345,7 +345,7 @@ func TestInitInstanceManager_LocalRegistersInstaller(t *testing.T) {
 
 	_, _, _, rayInstaller := initInstanceManager(
 		"test-session", &fakeCloudProvider{}, gcsClient,
-		newProviderConfigConfig("local"), make(chan error, ErrorQueueCapacity), make(chan error, ErrorQueueCapacity))
+		newProviderConfigConfig("local"), make(chan error, ErrorQueueCapacity), make(chan error, ErrorQueueCapacity), nil)
 
 	assert.NotNil(t, rayInstaller)
 }
@@ -364,7 +364,7 @@ func TestInitInstanceManager_DisableNodeUpdaters(t *testing.T) {
 
 	_, _, _, rayInstaller := initInstanceManager(
 		"test-session", &fakeCloudProvider{}, newFakeGcsReply(1),
-		config, make(chan error, ErrorQueueCapacity), make(chan error, ErrorQueueCapacity))
+		config, make(chan error, ErrorQueueCapacity), make(chan error, ErrorQueueCapacity), nil)
 
 	assert.Nil(t, rayInstaller)
 }

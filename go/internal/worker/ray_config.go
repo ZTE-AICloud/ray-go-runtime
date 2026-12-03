@@ -338,16 +338,20 @@ func parseClusterFlags(cmd *cobra.Command, config *RayConfig) error {
 		log.Log.V(1).Info("Code search path set from command line", "paths", config.CodeSearchPath)
 	}
 
-	if username, err := cmd.Flags().GetString(RedisUsername); err == nil && username != Dummy_Default_Value {
-		config.RedisUsername = username
-	} else {
+	username, err := cmd.Flags().GetString(RedisUsername)
+	if err != nil {
 		return err
 	}
+	if username != Dummy_Default_Value {
+		config.RedisUsername = username
+	}
 
-	if password, err := cmd.Flags().GetString(RedisPassword); err == nil && password != Dummy_Default_Value {
-		config.RedisPassword = password
-	} else {
+	password, err := cmd.Flags().GetString(RedisPassword)
+	if err != nil {
 		return err
+	}
+	if password != Dummy_Default_Value {
+		config.RedisPassword = password
 	}
 
 	jobID, err := cmd.Flags().GetString(JobID)
@@ -358,7 +362,11 @@ func parseClusterFlags(cmd *cobra.Command, config *RayConfig) error {
 		config.JobID = jobID
 	}
 
-	if clusterID, err := cmd.Flags().GetString(ClusterID); err == nil && clusterID != "" {
+	clusterID, err := cmd.Flags().GetString(ClusterID)
+	if err != nil {
+		return err
+	}
+	if clusterID != "" {
 		config.ClusterID = clusterID
 	}
 

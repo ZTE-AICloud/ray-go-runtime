@@ -1609,6 +1609,33 @@ def test_build_go_runtime_env_agent_command_subcommand():
     )
     assert command[0].endswith("raygo")
     assert command[1] == ray_constants.RAYGO_AVAILABLE_COMMAND_RUNTIME_ENV_AGENT
+    # When stdout/stderr are not redirected, logs go to stderr with component format.
+    assert "--logging-filename=" in command
+    expected_format = ray_constants.LOGGER_FORMAT_STDERR.format(
+        component=ray_constants.PROCESS_TYPE_RUNTIME_ENV_AGENT
+    )
+    assert f"--logging-format={expected_format}" in command
+
+    # When redirecting to files with a log filepath, pass --logging-filename=<basename>.
+    command_with_files = ray._private.services.build_go_runtime_env_agent_command(
+        "127.0.0.1",
+        "12345",
+        "127.0.0.1:6379",
+        "0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+        "/tmp/resource_dir",
+        512 * 1024 * 1024,
+        5,
+        "/tmp/ray/logs",
+        "/tmp/ray/tmp",
+        "/tmp/ray/session",
+        "0" * 32,
+        runtime_env_agent_stdout_filepath="/tmp/ray/logs/runtime_env_agent.out",
+        runtime_env_agent_stderr_filepath="/tmp/ray/logs/runtime_env_agent.err",
+        runtime_env_agent_log_filepath="/tmp/ray/logs/runtime_env_agent.log",
+    )
+    assert "--logging-filename=runtime_env_agent.log" in command_with_files
+    assert "--logging-filename=" not in command_with_files
+    assert not any(flag.startswith("--logging-format=") for flag in command_with_files)
 
 
 def test_start_monitor_uses_go_command_when_enabled(monkeypatch, tmp_path):

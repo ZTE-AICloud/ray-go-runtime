@@ -199,6 +199,33 @@ func TestExecCmdStreamToLogger(t *testing.T) {
 	}
 }
 
+func TestExecCmdStreamToLogger_CapturesStderr(t *testing.T) {
+	ctx := context.Background()
+	logger := log.Log
+
+	exitCode, output, err := execCmdStreamToLogger(
+		ctx,
+		[]string{"sh", "-c", "echo stdout_msg; echo stderr_msg 1>&2; exit 2"},
+		logger,
+	)
+	assert.NoError(t, err)
+	assert.Equal(t, 2, exitCode)
+	assert.Contains(t, output, "stdout_msg")
+	assert.Contains(t, output, "stderr_msg")
+}
+
+func TestExecCmdStreamToLogger_ReceivesWorkingDirFromContext(t *testing.T) {
+	ctx := WithCreateWorkingDir(context.Background(), "/tmp/ray/custom_wd")
+	exitCode, output, err := execCmdStreamToLogger(
+		ctx,
+		[]string{"sh", "-c", "echo $" + RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR},
+		log.Log,
+	)
+	assert.NoError(t, err)
+	assert.Equal(t, 0, exitCode)
+	assert.Contains(t, output, "/tmp/ray/custom_wd")
+}
+
 func TestGetCondaEnvs(t *testing.T) {
 	tests := []struct {
 		name     string

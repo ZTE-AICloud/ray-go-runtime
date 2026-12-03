@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/ray-project/ray/go/internal/common"
 	"github.com/ray-project/ray/go/pkg/log"
 )
@@ -192,6 +193,9 @@ type pythonBridgePlugin struct {
 }
 
 var resolvePluginPython = func() string {
+	if p := strings.TrimSpace(PythonExecutable); p != "" {
+		return p
+	}
 	if p := strings.TrimSpace(os.Getenv("RAY_PYTHON_EXECUTABLE")); p != "" {
 		return p
 	}
@@ -309,6 +313,9 @@ func (p *pythonBridgePlugin) call(ctx context.Context, payload map[string]any, o
 		return err
 	}
 	cmd := exec.CommandContext(ctx, p.pythonBin, "-c", pythonPluginBridgeScript)
+	if wd, ok := CreateWorkingDirFromContext(ctx); ok {
+		cmd.Env = append(os.Environ(), RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR+"="+wd)
+	}
 	cmd.Stdin = bytes.NewReader(rawIn)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -507,7 +514,7 @@ func (m *RuntimeEnvPluginManager) AddPlugin(plugin RuntimeEnvPlugin) error {
 // CreateURICacheForPlugin creates a URI cache for a plugin.
 func (m *RuntimeEnvPluginManager) CreateURICacheForPlugin(plugin RuntimeEnvPlugin) *URICache {
 	// The default cache size is 10 GB.
-	cacheSizeEnvVar := fmt.Sprintf("RAY_RUNTIME_ENV_%s_CACHE_SIZE_GB", plugin.Name())
+	cacheSizeEnvVar := fmt.Sprintf("RAY_RUNTIME_ENV_%s_CACHE_SIZE_GB", strings.ToUpper(plugin.Name()))
 	size := common.EnvFloat(cacheSizeEnvVar, float64(DefaultMaxURICacheSizeBytes)/(1024*1024*1024))
 	cacheSizeBytes := int64((1024 * 1024 * 1024) * size)
 
@@ -555,6 +562,7 @@ type PluginCreateContext struct {
 	Plugin     RuntimeEnvPlugin
 	URICache   *URICache
 	Context    *RuntimeEnvContext
+	Logger     logr.Logger
 }
 
 // CreateForPluginIfNeeded sets up the plugin environment if needed (if it has
@@ -565,6 +573,10 @@ func CreateForPluginIfNeeded(createCtx *PluginCreateContext) error {
 	plugin := createCtx.Plugin
 	uriCache := createCtx.URICache
 	context := createCtx.Context
+	setupLogger := createCtx.Logger
+	if setupLogger.GetSink() == nil {
+		setupLogger = log.Log
+	}
 
 	// Check whether the plugin is present in the runtimeEnv.
 	name := plugin.Name()
@@ -582,7 +594,7 @@ func CreateForPluginIfNeeded(createCtx *PluginCreateContext) error {
 	uris := plugin.GetURIs(runtimeEnv)
 
 	if len(uris) == 0 {
-		log.Log.V(1).Info("No URIs for runtime env plugin; create always without checking the cache",
+		setupLogger.V(1).Info("No URIs for runtime env plugin; create always without checking the cache",
 			"plugin", name)
 		if _, err := plugin.Create(ctx, "", runtimeEnv, context); err != nil {
 			return fmt.Errorf("plugin %s create failed: %w", name, err)
@@ -590,14 +602,14 @@ func CreateForPluginIfNeeded(createCtx *PluginCreateContext) error {
 	} else {
 		for _, uri := range uris {
 			if !uriCache.Contains(uri) {
-				log.Log.V(1).Info("Cache miss for URI", "uri", uri)
+				setupLogger.V(1).Info("Cache miss for URI", "uri", uri)
 				sizeBytes, err := plugin.Create(ctx, uri, runtimeEnv, context)
 				if err != nil {
 					return fmt.Errorf("plugin %s create failed for URI %s: %w", name, uri, err)
 				}
 				uriCache.Add(uri, sizeBytes)
 			} else {
-				log.Log.Info("Runtime env is already installed and will be reused",
+				setupLogger.Info("Runtime env is already installed and will be reused",
 					"plugin", name, "uri", uri)
 				uriCache.MarkUsed(uri)
 			}

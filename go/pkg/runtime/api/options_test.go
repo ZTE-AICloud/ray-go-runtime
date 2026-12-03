@@ -198,3 +198,21 @@ func TestActorOptionsWithNodeAffinity(t *testing.T) {
 		t.Error("NodeAffinity.Soft = true, want false")
 	}
 }
+
+func TestActorCreationOptionsConvertRespectsIsDetached(t *testing.T) {
+	opts := NewActorCreationOptionsBuilder().
+		WithDetached(true).
+		Build()
+	sub := opts.ConvertToActorCreationOptions()
+	if sub.Lifetime != submitter.ActorLifetimeDetached {
+		t.Errorf("converted Lifetime = %v, want ActorLifetimeDetached when IsDetached=true", sub.Lifetime)
+	}
+
+	nonDetached := NewActorCreationOptionsBuilder().
+		WithDetached(false).
+		Build()
+	subNonDetached := nonDetached.ConvertToActorCreationOptions()
+	if subNonDetached.Lifetime != submitter.ActorLifetimeNonDetached {
+		t.Errorf("converted Lifetime = %v, want ActorLifetimeNonDetached when IsDetached=false", subNonDetached.Lifetime)
+	}
+}

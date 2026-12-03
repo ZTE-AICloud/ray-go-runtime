@@ -19,6 +19,7 @@ package runtime_env_agent
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -231,18 +232,27 @@ func runRuntimeEnvAgent(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to create runtime env agent service: %w", err)
 	}
+	defer agentService.Close()
+
+	// Derive a cancellable context so the parent raylet death watcher can
+	// shut down the runtime env agent cleanly when the raylet exits.
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if !isWindows {
+		agent.StartParentWatcher(runCtx, cancel)
+	}
 
 	// 3. Create the HTTP server. When the port is OS-assigned (0), the bound
 	// port is persisted to the session directory so the raylet's
 	// WaitForPersistedPort finds it; without a persisted file the raylet
 	// times out and FATALs.
-	addr := fmt.Sprintf("%s:%d", nodeIPAddress, runtimeEnvAgentPort)
+	addr := net.JoinHostPort(nodeIPAddress, strconv.Itoa(runtimeEnvAgentPort))
 	server := agent.NewHTTPServer(addr, agentService)
 	if sessionDir != "" && nodeID != "" {
 		portFileName := fmt.Sprintf("runtime_env_agent_port_%s", nodeID)
 		server.OnBound = func(port int) {
 			portFile := filepath.Join(sessionDir, portFileName)
-			if err := os.WriteFile(portFile, []byte(strconv.Itoa(port)), 0644); err != nil {
+			if err := persistPortAtomic(sessionDir, portFileName, port); err != nil {
 				log.Log.Error(err, "Failed to persist runtime env agent port", "file", portFile)
 				return
 			}
@@ -250,14 +260,47 @@ func runRuntimeEnvAgent(ctx context.Context) error {
 		}
 	}
 
-	// 4. Start the HTTP server (blocks until ctx is cancelled).
+	// 4. Start the HTTP server (blocks until runCtx is cancelled).
 	log.Log.Info("Starting HTTP server", "address", addr)
-	if err := server.Start(ctx); err != nil {
+	if err := server.Start(runCtx); err != nil {
 		return fmt.Errorf("failed to start HTTP server: %w", err)
 	}
 
 	log.Log.Info("Shutting down runtime env agent")
 
+	return nil
+}
+
+// persistPortAtomic writes port to a temporary file in dir and renames it into
+// place so the raylet never observes a partially written or empty port file.
+func persistPortAtomic(dir, filename string, port int) error {
+	tmpFile, err := os.CreateTemp(dir, filename+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.WriteString(strconv.Itoa(port)); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, filename)); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 

@@ -46,6 +46,10 @@ type URICache struct {
 	usedURIs map[string]struct{}
 	// unusedURIs holds the URIs that are not in use and can be deleted.
 	unusedURIs map[string]struct{}
+	// unusedOrder records the LRU order in which URIs became unused (oldest first).
+	unusedOrder []string
+	// uriSizes tracks the estimated size in bytes recorded for each URI.
+	uriSizes map[string]int64
 	// deleteFn deletes a URI.
 	deleteFn DeleteFunc
 	// totalSizeBytes is the total size of all URIs in the cache.
@@ -85,6 +89,7 @@ func NewURICache(opts ...URICacheOption) *URICache {
 	cache := &URICache{
 		usedURIs:          make(map[string]struct{}),
 		unusedURIs:        make(map[string]struct{}),
+		uriSizes:          make(map[string]int64),
 		deleteFn:          func(uri string) int64 { return 0 },
 		maxTotalSizeBytes: DefaultMaxURICacheSizeBytes,
 		debugMode:         false,
@@ -105,6 +110,7 @@ func (c *URICache) MarkUnused(uri string) {
 		logger.Info("URI is already unused", "uri", uri)
 	} else {
 		c.unusedURIs[uri] = struct{}{}
+		c.unusedOrder = append(c.unusedOrder, uri)
 		delete(c.usedURIs, uri)
 	}
 	logger.Info("Marked URI unused", "uri", uri)
@@ -115,21 +121,7 @@ func (c *URICache) MarkUnused(uri string) {
 	c.checkValidLocked()
 	c.mu.Unlock()
 
-	// Run the delete callbacks after releasing the lock to avoid deadlock.
-	// Accumulate the number of bytes deleted and update totalSizeBytes once.
-	var totalBytesDeleted int64 = 0
-	for _, uri := range urisToEvict {
-		numBytesDeleted := c.deleteFn(uri)
-		totalBytesDeleted += numBytesDeleted
-		logger.Info("Deleted URI", "uri", uri, "size", numBytesDeleted)
-	}
-
-	// Update the total size in one shot.
-	if totalBytesDeleted > 0 {
-		c.mu.Lock()
-		c.totalSizeBytes -= int64(totalBytesDeleted)
-		c.mu.Unlock()
-	}
+	c.evictURIs(urisToEvict)
 }
 
 // MarkUsed marks a URI as in use; in-use URIs are never deleted.
@@ -160,6 +152,7 @@ func (c *URICache) Add(uri string, sizeBytes int64) {
 	delete(c.unusedURIs, uri)
 
 	c.usedURIs[uri] = struct{}{}
+	c.uriSizes[uri] += sizeBytes
 	c.totalSizeBytes += sizeBytes
 
 	// Collect all URIs to evict, then release the lock before running the
@@ -168,19 +161,25 @@ func (c *URICache) Add(uri string, sizeBytes int64) {
 	c.checkValidLocked()
 	c.mu.Unlock()
 
-	// Run the delete callbacks after releasing the lock to avoid deadlock.
-	// Accumulate the number of bytes deleted and update totalSizeBytes once.
-	var totalBytesDeleted int64 = 0
+	c.evictURIs(urisToEvict)
+}
+
+// evictURIs runs deleteFn outside the cache lock and adjusts totalSizeBytes.
+func (c *URICache) evictURIs(urisToEvict []string) {
+	if len(urisToEvict) == 0 {
+		return
+	}
+
+	var totalBytesDeleted int64
 	for _, uri := range urisToEvict {
 		numBytesDeleted := c.deleteFn(uri)
 		totalBytesDeleted += numBytesDeleted
 		logger.Info("Deleted URI", "uri", uri, "size", numBytesDeleted)
 	}
 
-	// Update the total size in one shot.
-	if totalBytesDeleted > 0 {
+	if totalBytesDeleted != 0 {
 		c.mu.Lock()
-		c.totalSizeBytes -= int64(totalBytesDeleted)
+		c.totalSizeBytes -= totalBytesDeleted
 		c.mu.Unlock()
 	}
 }
@@ -201,21 +200,39 @@ func (c *URICache) Contains(uri string) bool {
 	return inUsed || inUnused
 }
 
-// collectURIsToEvictLocked collects the list of URIs to evict.
+// collectURIsToEvictLocked collects the minimal set of least-recently-unused
+// URIs needed to bring totalSizeBytes within maxTotalSizeBytes.
 // The caller must already hold the lock.
 func (c *URICache) collectURIsToEvictLocked() []string {
 	var urisToEvict []string
+	var pendingFreed int64
 
-	for len(c.unusedURIs) > 0 && c.totalSizeBytes > c.maxTotalSizeBytes {
-		// Pick an arbitrary unused URI (Go map iteration order is random).
-		var arbitraryUnusedURI string
-		for uri := range c.unusedURIs {
-			arbitraryUnusedURI = uri
-			break
+	for len(c.unusedURIs) > 0 && c.totalSizeBytes-pendingFreed > c.maxTotalSizeBytes {
+		var candidate string
+		found := false
+		for len(c.unusedOrder) > 0 {
+			next := c.unusedOrder[0]
+			c.unusedOrder = c.unusedOrder[1:]
+			if _, ok := c.unusedURIs[next]; ok {
+				candidate = next
+				found = true
+				break
+			}
+		}
+		if !found {
+			for uri := range c.unusedURIs {
+				candidate = uri
+				break
+			}
 		}
 
-		delete(c.unusedURIs, arbitraryUnusedURI)
-		urisToEvict = append(urisToEvict, arbitraryUnusedURI)
+		delete(c.unusedURIs, candidate)
+		estSize := c.uriSizes[candidate]
+		delete(c.uriSizes, candidate)
+		if estSize > 0 {
+			pendingFreed += estSize
+		}
+		urisToEvict = append(urisToEvict, candidate)
 	}
 
 	return urisToEvict

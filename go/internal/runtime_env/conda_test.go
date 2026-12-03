@@ -227,3 +227,51 @@ func TestApplyRuntimeEnvHookUnsetAndSetupHook(t *testing.T) {
 		t.Errorf("%s = %q, want my_pkg.setup_hook", WorkerProcessSetupHookEnvVar, envCtx.EnvVars[WorkerProcessSetupHookEnvVar])
 	}
 }
+
+func TestApplyWorkerProcessSetupHook_PreservesCallableKey(t *testing.T) {
+	// Python driver exports callable hooks by storing the GCS function key in
+	// env_vars[__RAY_WORKER_PROCESS_SETUP_HOOK_ENV_VAR] and placing the bare
+	// function name in runtime_env["worker_process_setup_hook"] for observability.
+	const gcsFuncKey = "ray_runtime_env_func::YWJjMTIz"
+	re := &RuntimeEnv{
+		FieldWorkerProcessSetupHook: "my_setup_fn",
+		FieldEnvVars: map[string]string{
+			WorkerProcessSetupHookEnvVar: gcsFuncKey,
+		},
+	}
+	envCtx := NewRuntimeEnvContext(re.EnvVars())
+	if err := ApplyWorkerProcessSetupHook(re, envCtx); err != nil {
+		t.Fatalf("ApplyWorkerProcessSetupHook failed: %v", err)
+	}
+	if got := envCtx.EnvVars[WorkerProcessSetupHookEnvVar]; got != gcsFuncKey {
+		t.Errorf("%s = %q, want preserved callable key %q", WorkerProcessSetupHookEnvVar, got, gcsFuncKey)
+	}
+}
+
+func TestParseAndValidateConda_JSONDeserializedMap(t *testing.T) {
+	// JSON deserialization yields map[string]interface{} for conda dict specs.
+	condaSpec := map[string]interface{}{
+		"dependencies": []interface{}{"pip", map[string]interface{}{"pip": []interface{}{"requests"}}},
+	}
+	parsed, err := parseAndValidateConda(condaSpec)
+	if err != nil {
+		t.Fatalf("parseAndValidateConda failed for map[string]interface{}: %v", err)
+	}
+	if _, ok := parsed.(map[string]interface{}); !ok {
+		t.Fatalf("expected map[string]interface{}, got %T", parsed)
+	}
+}
+
+func TestCondaPlugin_SharedMutexSerializes(t *testing.T) {
+	plugin, err := NewCondaPlugin(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewCondaPlugin failed: %v", err)
+	}
+	// Verify the plugin holds a real shared struct mutex rather than a stack-local lock.
+	plugin.installsAndDeletionsMu.Lock()
+	locked := !plugin.installsAndDeletionsMu.TryLock()
+	plugin.installsAndDeletionsMu.Unlock()
+	if !locked {
+		t.Fatal("expected installsAndDeletionsMu to prevent concurrent acquisition")
+	}
+}

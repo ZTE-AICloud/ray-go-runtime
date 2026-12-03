@@ -215,6 +215,9 @@ func getObjectsInParallel[T any](
 	// Check for errors
 	for i, err := range errs {
 		if err != nil {
+			if refs[i] == nil {
+				return nil, fmt.Errorf("failed to get object at index %d: %w", i, err)
+			}
 			return nil, fmt.Errorf("failed to get object %s: %w", refs[i].ObjectID().Hex(), err)
 		}
 	}
@@ -307,16 +310,23 @@ func Wait[T any](refs []*ObjectRef[T], numReturns int, timeoutMs int64, fetchLoc
 		return nil, err
 	}
 
-	// Build result
+	// Build result, advancing flagIdx only for non-nil refs so readyFlags
+	// stays aligned with the objectIDs slice passed to WaitWithOptions.
 	ready := make([]*ObjectRef[T], 0)
 	unready := make([]*ObjectRef[T], 0)
 
-	for i, ref := range refs {
-		if ref != nil && i < len(readyFlags) && readyFlags[i] {
+	flagIdx := 0
+	for _, ref := range refs {
+		if ref == nil {
+			unready = append(unready, ref)
+			continue
+		}
+		if flagIdx < len(readyFlags) && readyFlags[flagIdx] {
 			ready = append(ready, ref)
 		} else {
 			unready = append(unready, ref)
 		}
+		flagIdx++
 	}
 
 	return NewWaitResult(ready, unready), nil

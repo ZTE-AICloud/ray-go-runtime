@@ -397,7 +397,7 @@ func TestImageURIPlugin_ModifyContext_SingleURI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plugin.workerPath = "/opt/conda/lib/python3.9/site-packages/ray/_private/workers/default_worker.py"
+	plugin.setWorkerPath("rayproject/ray:nightly-py39", "/opt/conda/lib/python3.9/site-packages/ray/_private/workers/default_worker.py")
 	context := &RuntimeEnvContext{
 		EnvVars: make(map[string]string),
 	}
@@ -408,9 +408,15 @@ func TestImageURIPlugin_ModifyContext_SingleURI(t *testing.T) {
 		t.Fatalf("Expected no error, got %v", err)
 	}
 
-	// Check that py_executable is set to the container command.
+	// Check that py_executable is set to the container command and mounts /tmp/ray:/tmp/ray.
 	if context.PyExecutable == "" {
 		t.Error("Expected PyExecutable to be set to container command")
+	}
+	if !strings.Contains(context.PyExecutable, "-v /tmp/ray:/tmp/ray") {
+		t.Errorf("Expected PyExecutable to mount /tmp/ray:/tmp/ray, got %s", context.PyExecutable)
+	}
+	if strings.Contains(context.PyExecutable, "image_uri_files") {
+		t.Errorf("Expected PyExecutable not to mount image_uri_files subdir, got %s", context.PyExecutable)
 	}
 	if context.OverrideWorkerEntrypoint == "" {
 		t.Error("Expected OverrideWorkerEntrypoint to be set")
@@ -423,7 +429,7 @@ func TestContainerPlugin_ModifyContext_WithConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plugin.workerPath = "/opt/conda/lib/python3.9/site-packages/ray/_private/workers/default_worker.py"
+	plugin.setWorkerPath("rayproject/ray:nightly-py39", "/opt/conda/lib/python3.9/site-packages/ray/_private/workers/default_worker.py")
 	context := &RuntimeEnvContext{
 		EnvVars: make(map[string]string),
 	}
@@ -879,7 +885,7 @@ func TestContainerConfig_WorkerPathOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	plugin.workerPath = "/default/worker.py"
+	plugin.setWorkerPath("rayproject/ray:test", "/default/worker.py")
 
 	context := &RuntimeEnvContext{
 		EnvVars: make(map[string]string),
@@ -991,5 +997,100 @@ func BenchmarkTempDirManager_CreateRemove(b *testing.B) {
 		if err := manager.removeTempDir(tmpDir); err != nil {
 			b.Fatalf("Failed to remove temp dir: %v", err)
 		}
+	}
+}
+
+func TestContainerPlugin_FromMapContainerConfigStruct(t *testing.T) {
+	// FromMap produces *ContainerConfig for runtime_env["container"].
+	runtimeEnv, err := FromMap(map[string]interface{}{
+		FieldContainer: map[string]interface{}{
+			"image":       "rayproject/ray:latest",
+			"worker_path": "/app/custom_worker.py",
+			"run_options": []interface{}{"--memory=2g"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("FromMap failed: %v", err)
+	}
+
+	plugin, err := NewContainerPlugin("/tmp/ray")
+	if err != nil {
+		t.Fatalf("NewContainerPlugin failed: %v", err)
+	}
+
+	if err := plugin.Validate(runtimeEnv); err != nil {
+		t.Fatalf("Validate failed for *ContainerConfig: %v", err)
+	}
+
+	uris := plugin.GetURIs(runtimeEnv)
+	if len(uris) != 1 || uris[0] != "rayproject/ray:latest" {
+		t.Fatalf("GetURIs = %v, want [rayproject/ray:latest]", uris)
+	}
+
+	envCtx := &RuntimeEnvContext{EnvVars: make(map[string]string)}
+	if err := plugin.ModifyContext(uris, runtimeEnv, envCtx); err != nil {
+		t.Fatalf("ModifyContext failed for *ContainerConfig: %v", err)
+	}
+	if envCtx.OverrideWorkerEntrypoint != "/app/custom_worker.py" {
+		t.Errorf("OverrideWorkerEntrypoint = %q, want /app/custom_worker.py", envCtx.OverrideWorkerEntrypoint)
+	}
+	if !strings.Contains(envCtx.PyExecutable, "--memory=2g") {
+		t.Errorf("PyExecutable missing run_options: %q", envCtx.PyExecutable)
+	}
+}
+
+func TestImageURIPlugin_MultiImageWorkerPathIsolation(t *testing.T) {
+	plugin, err := NewImageURIPlugin("/tmp/ray")
+	if err != nil {
+		t.Fatalf("NewImageURIPlugin failed: %v", err)
+	}
+
+	const imgA = "example.com/ray:py310"
+	const imgB = "example.com/ray:py311"
+	const pathA = "/opt/py310/default_worker.py"
+	const pathB = "/opt/py311/default_worker.py"
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			plugin.setWorkerPath(imgA, pathA)
+		}()
+		go func() {
+			defer wg.Done()
+			plugin.setWorkerPath(imgB, pathB)
+		}()
+	}
+	wg.Wait()
+
+	ctxA := &RuntimeEnvContext{EnvVars: make(map[string]string)}
+	ctxB := &RuntimeEnvContext{EnvVars: make(map[string]string)}
+	if err := plugin.ModifyContext([]string{imgA}, nil, ctxA); err != nil {
+		t.Fatalf("ModifyContext(imgA) failed: %v", err)
+	}
+	if err := plugin.ModifyContext([]string{imgB}, nil, ctxB); err != nil {
+		t.Fatalf("ModifyContext(imgB) failed: %v", err)
+	}
+	if ctxA.OverrideWorkerEntrypoint != pathA {
+		t.Errorf("imgA worker path = %q, want %q", ctxA.OverrideWorkerEntrypoint, pathA)
+	}
+	if ctxB.OverrideWorkerEntrypoint != pathB {
+		t.Errorf("imgB worker path = %q, want %q", ctxB.OverrideWorkerEntrypoint, pathB)
+	}
+
+	// Deleting imgA must not remove imgB's worker path or active in-flight temp dirs.
+	inFlightDir, err := globalTempDirManager.createTempDir("ray_inflight_")
+	if err != nil {
+		t.Fatalf("createTempDir failed: %v", err)
+	}
+	defer globalTempDirManager.removeTempDir(inFlightDir)
+
+	plugin.DeleteURI(imgA)
+	if got := plugin.getWorkerPath(imgB); got != pathB {
+		t.Errorf("imgB worker path after DeleteURI(imgA) = %q, want %q", got, pathB)
+	}
+	if _, err := os.Stat(inFlightDir); err != nil {
+		t.Errorf("expected in-flight temp dir to remain intact after DeleteURI, stat err: %v", err)
 	}
 }

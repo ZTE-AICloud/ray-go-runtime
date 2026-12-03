@@ -1,0 +1,14 @@
+#!/bin/bash
+# Deterministic kubectl stub for the memtest CLI tests: one head pod and one
+# worker pod Running, raylet present on exec. Matching is intentionally
+# pattern-based; the tests only need stable, plausible outputs.
+case "$*" in
+  *"-l ray.io/node-type=worker"*|*"node-type=worker,"*)
+    echo "memtest-worker-0" ;;
+  *get*pods*|*get*pod\ *|*"-l ray.io/node-type=head"*)
+    echo "memtest-head-0" ;;
+  *exec*)
+    echo "raylet" ;;
+  *)
+    echo "" ;;
+esac

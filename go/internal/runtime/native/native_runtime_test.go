@@ -17,6 +17,7 @@
 package native
 
 import (
+	"encoding/hex"
 	"errors"
 	"reflect"
 	"sync"
@@ -216,5 +217,42 @@ func TestNativeRuntime_ResourceManagerFetcherAndGpuIds(t *testing.T) {
 	want := map[string][]string{"GPU": {"0", "2"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("GetWorkerResourceIds() = %v, want %v", got, want)
+	}
+}
+
+func TestConvertToBaseOptions_DecodesHexClusterID(t *testing.T) {
+	clusterID := ids.NewClusterID()
+	jobID := ids.NewJobID()
+	apiOpts := &options.InitializeOptions{
+		WorkerType: options.WorkerTypeDriver,
+		Job: options.JobOptions{
+			JobID:     jobID.Hex(),
+			ClusterID: clusterID.Hex(),
+		},
+	}
+
+	baseOpts, err := convertToBaseOptions(apiOpts)
+	if err != nil {
+		t.Fatalf("convertToBaseOptions() error = %v", err)
+	}
+	wantBytes, err := hex.DecodeString(clusterID.Hex())
+	if err != nil {
+		t.Fatalf("hex.DecodeString failed: %v", err)
+	}
+	if !reflect.DeepEqual(baseOpts.Job.ClusterID, wantBytes) {
+		t.Fatalf("ClusterID bytes = %x (len %d), want %x (len %d)",
+			baseOpts.Job.ClusterID, len(baseOpts.Job.ClusterID), wantBytes, len(wantBytes))
+	}
+
+	// Invalid hex ClusterID must return an error instead of raw ASCII bytes.
+	invalidOpts := &options.InitializeOptions{
+		WorkerType: options.WorkerTypeDriver,
+		Job: options.JobOptions{
+			JobID:     jobID.Hex(),
+			ClusterID: "not-valid-hex!",
+		},
+	}
+	if _, err := convertToBaseOptions(invalidOpts); err == nil {
+		t.Fatal("convertToBaseOptions() succeeded for invalid hex ClusterID, want error")
 	}
 }

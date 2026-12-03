@@ -692,3 +692,61 @@ func TestGetLocalDirFromURI_Basic(t *testing.T) {
 		t.Errorf("expected %q, got %q", expected, localDir)
 	}
 }
+
+func TestWorkingDirPlugin_ModifyContext_QuotesSpaces(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell quoting test is Unix-only")
+	}
+	tmpDir := filepath.Join(t.TempDir(), "dir with spaces")
+	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	plugin := &WorkingDirPlugin{resourcesDir: tmpDir}
+	testDir := filepath.Join(tmpDir, "pkg_dir")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	envCtx := &RuntimeEnvContext{}
+	if err := plugin.ModifyContext([]string{"gcs://pkg_dir"}, &RuntimeEnv{}, envCtx); err != nil {
+		t.Fatalf("ModifyContext failed: %v", err)
+	}
+	if len(envCtx.CommandPrefix) < 3 || envCtx.CommandPrefix[0] != "cd" {
+		t.Fatalf("unexpected CommandPrefix: %v", envCtx.CommandPrefix)
+	}
+	quoted := envCtx.CommandPrefix[1]
+	if !strings.HasPrefix(quoted, "'") || !strings.HasSuffix(quoted, "'") {
+		t.Errorf("expected space-containing path to be shell-quoted, got %q", quoted)
+	}
+}
+
+func TestWorkingDirPlugin_WithWorkingDirContext_DoesNotMutateProcessEnv(t *testing.T) {
+	t.Setenv(RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR, "original_env_val")
+
+	tmpDir := t.TempDir()
+	plugin := &WorkingDirPlugin{resourcesDir: tmpDir}
+	testDir := filepath.Join(tmpDir, "work_ctx_dir")
+	if err := os.MkdirAll(testDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, err := plugin.WithWorkingDirContext(context.Background(), "gcs://work_ctx_dir")
+	if err != nil {
+		t.Fatalf("WithWorkingDirContext failed: %v", err)
+	}
+
+	// Process-global env must remain untouched.
+	if got := os.Getenv(RAY_RUNTIME_ENV_CREATE_WORKING_DIR_ENV_VAR); got != "original_env_val" {
+		t.Errorf("expected global env unchanged, got %q", got)
+	}
+	// Derived context must carry the working dir.
+	wd, ok := CreateWorkingDirFromContext(ctx)
+	if !ok || wd != filepath.ToSlash(testDir) {
+		t.Errorf("CreateWorkingDirFromContext(ctx) = (%q, %v), want (%q, true)", wd, ok, filepath.ToSlash(testDir))
+	}
+	// Plain context falls back to process env for backwards compatibility.
+	fallback, ok := CreateWorkingDirFromContext(context.Background())
+	if !ok || fallback != "original_env_val" {
+		t.Errorf("fallback CreateWorkingDirFromContext = (%q, %v), want (original_env_val, true)", fallback, ok)
+	}
+}

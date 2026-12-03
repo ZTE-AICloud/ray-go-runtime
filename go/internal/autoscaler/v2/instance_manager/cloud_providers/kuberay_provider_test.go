@@ -153,3 +153,28 @@ func TestKubeRayProviderTerminateMissingGroupLabel(t *testing.T) {
 	// Should not be marked processed, so retrying still returns error.
 	require.Error(t, p.Terminate([]string{"ray-worker-nogroup"}, "req-missing-group"))
 }
+
+func TestKubeRayProviderIsRunningChecksContainerStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/test-ns/pods" {
+			_, _ = w.Write([]byte(`{"items":[
+				{"metadata":{"name":"pod-running","labels":{"ray.io/cluster":"rc1","ray.io/node-type":"worker","ray.io/group":"wg1"}},"status":{"phase":"Running","containerStatuses":[{"state":{"running":{"startedAt":"2026-01-01T00:00:00Z"}}}]}},
+				{"metadata":{"name":"pod-crashloop","labels":{"ray.io/cluster":"rc1","ray.io/node-type":"worker","ray.io/group":"wg1"}},"status":{"phase":"Running","containerStatuses":[{"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}},
+				{"metadata":{"name":"pod-terminated-container","labels":{"ray.io/cluster":"rc1","ray.io/node-type":"worker","ray.io/group":"wg1"}},"status":{"phase":"Running","containerStatuses":[{"state":{"terminated":{"exitCode":1}}}]}},
+				{"metadata":{"name":"pod-no-statuses","labels":{"ray.io/cluster":"rc1","ray.io/node-type":"worker","ray.io/group":"wg1"}},"status":{"phase":"Running"}}
+			]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	p := newKubeRayProviderWithClient("rc1", "test-ns", srv.URL, srv.Client())
+	instances, err := p.GetNonTerminated()
+	require.NoError(t, err)
+	require.Len(t, instances, 4)
+	assert.True(t, instances["pod-running"].IsRunning)
+	assert.False(t, instances["pod-crashloop"].IsRunning)
+	assert.False(t, instances["pod-terminated-container"].IsRunning)
+	assert.False(t, instances["pod-no-statuses"].IsRunning)
+}

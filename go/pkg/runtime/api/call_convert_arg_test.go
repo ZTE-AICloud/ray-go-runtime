@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/ray-project/ray/go/pkg/ids"
+	"github.com/ray-project/ray/go/pkg/runtime/contract"
 	"github.com/ray-project/ray/go/pkg/runtime/object"
 )
 
@@ -63,5 +65,58 @@ func TestConvertArgToFunctionArgTypedRefByRef(t *testing.T) {
 	arg := convertArgToFunctionArg(ref)
 	if !arg.IsPassByRef() {
 		t.Fatal("typed ObjectRef arg routed by value, want by-ref")
+	}
+}
+
+type ownerLookupStore struct {
+	*recordingObjectStore
+	addr []byte
+}
+
+func (s *ownerLookupStore) GetOwnerAddress(objectID *ids.ObjectID) ([]byte, error) {
+	return s.addr, nil
+}
+
+type ownerWorkerContext struct {
+	contract.WorkerContext
+	rpcAddr []byte
+}
+
+func (w ownerWorkerContext) GetRpcAddress() []byte {
+	return w.rpcAddr
+}
+
+type ownerLookupRuntime struct {
+	recordingRuntime
+	wc contract.WorkerContext
+}
+
+func (r ownerLookupRuntime) WorkerContext() contract.WorkerContext {
+	return r.wc
+}
+
+func TestResolveObjectRefOwnerAddress(t *testing.T) {
+	oid := ids.NewObjectID()
+	storeAddr := []byte("store-owner-addr")
+	workerAddr := []byte("worker-rpc-addr")
+
+	rtWithStoreOwner := ownerLookupRuntime{
+		recordingRuntime: recordingRuntime{store: &ownerLookupStore{recordingObjectStore: newRecordingObjectStore(), addr: storeAddr}},
+		wc:               ownerWorkerContext{rpcAddr: workerAddr},
+	}
+	if got := resolveObjectRefOwnerAddress(oid, rtWithStoreOwner); !bytes.Equal(got, storeAddr) {
+		t.Fatalf("got %q, want %q from object store", got, storeAddr)
+	}
+
+	rtFallback := ownerLookupRuntime{
+		recordingRuntime: recordingRuntime{store: &ownerLookupStore{recordingObjectStore: newRecordingObjectStore(), addr: nil}},
+		wc:               ownerWorkerContext{rpcAddr: workerAddr},
+	}
+	if got := resolveObjectRefOwnerAddress(oid, rtFallback); !bytes.Equal(got, workerAddr) {
+		t.Fatalf("got %q, want %q fallback from worker context", got, workerAddr)
+	}
+
+	if got := resolveObjectRefOwnerAddress(oid, nil); got != nil {
+		t.Fatalf("got %q for nil runtime, want nil", got)
 	}
 }

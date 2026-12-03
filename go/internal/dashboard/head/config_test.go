@@ -173,3 +173,29 @@ func TestParseConfigFromFlagsCodeSearchPathUnset(t *testing.T) {
 		t.Fatalf("CodeSearchPath = %v, want nil", cfg.CodeSearchPath)
 	}
 }
+
+func TestParseConfigFromFlagsGCSIsPassive(t *testing.T) {
+	cfg, err := ParseConfigFromFlags([]string{"--gcs-address=127.0.0.1:6379"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GCSIsPassive {
+		t.Fatal("GCSIsPassive default = true, want false")
+	}
+
+	cfg, err = ParseConfigFromFlags([]string{"--gcs-address=127.0.0.1:6379", "--gcs-is-passive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.GCSIsPassive {
+		t.Fatal("GCSIsPassive with --gcs-is-passive = false, want true")
+	}
+
+	cfg, err = ParseConfigFromFlags([]string{"--gcs-address=127.0.0.1:6379", "--gcs-is-passive=false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GCSIsPassive {
+		t.Fatal("GCSIsPassive with --gcs-is-passive=false = true, want false")
+	}
+}

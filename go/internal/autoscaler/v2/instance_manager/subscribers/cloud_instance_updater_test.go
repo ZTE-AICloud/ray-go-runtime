@@ -163,3 +163,47 @@ func TestCloudInstanceUpdater_ProviderError(t *testing.T) {
 	assert.Len(t, provider.launchCalls, 1)
 	assert.Len(t, provider.terminateCalls, 1)
 }
+
+type fakeStoppedNodesReporter struct {
+	calls []int
+}
+
+func (f *fakeStoppedNodesReporter) IncStoppedNodes(count int) {
+	f.calls = append(f.calls, count)
+}
+
+func TestCloudInstanceUpdater_TerminateDeduplicatesAndSkipsEmpty(t *testing.T) {
+	provider := &fakeCloudProvider{}
+	updater := NewCloudInstanceUpdater(provider)
+
+	updater.Notify([]*proto.InstanceUpdateEvent{
+		newEvent(proto.Instance_TERMINATING, "type-a", "", "cloud-1"),
+		newEvent(proto.Instance_TERMINATING, "type-a", "", ""),
+		newEvent(proto.Instance_TERMINATING, "type-a", "", "cloud-2"),
+		newEvent(proto.Instance_TERMINATING, "type-a", "", "cloud-1"),
+	})
+
+	assert.Len(t, provider.terminateCalls, 1)
+	assert.Equal(t, []string{"cloud-1", "cloud-2"}, provider.terminateCalls[0].ids)
+
+	// All-empty cloud instance IDs should not invoke provider.Terminate at all.
+	provider.terminateCalls = nil
+	updater.Notify([]*proto.InstanceUpdateEvent{
+		newEvent(proto.Instance_TERMINATING, "type-a", "", ""),
+	})
+	assert.Empty(t, provider.terminateCalls)
+}
+
+func TestCloudInstanceUpdater_CountsStoppedNodesOnceOnTerminated(t *testing.T) {
+	provider := &fakeCloudProvider{}
+	reporter := &fakeStoppedNodesReporter{}
+	updater := NewCloudInstanceUpdater(provider, reporter)
+
+	updater.Notify([]*proto.InstanceUpdateEvent{
+		newEvent(proto.Instance_TERMINATED, "type-a", "", "cloud-1"),
+		newEvent(proto.Instance_TERMINATED, "type-a", "", "cloud-2"),
+		newEvent(proto.Instance_TERMINATED, "type-a", "", ""),
+	})
+
+	assert.Equal(t, []int{2}, reporter.calls)
+}

@@ -29,13 +29,22 @@ import (
 // - Cluster resource changes
 // - Warnings about infeasible resource requests
 type AutoscalerEventLogger struct {
-	logger *event.EventLoggerAdapter
+	logger          *event.EventLoggerAdapter
+	logClusterShape bool
 }
 
 // NewAutoscalerEventLogger creates the autoscaler event logger.
-func NewAutoscalerEventLogger(logger *event.EventLoggerAdapter) (*AutoscalerEventLogger, error) {
+// logClusterShape defaults to true when omitted; pass false for read-only
+// clusters to suppress Adding/Removing/Resized to events while still logging
+// infeasible resource warnings.
+func NewAutoscalerEventLogger(logger *event.EventLoggerAdapter, logClusterShape ...bool) (*AutoscalerEventLogger, error) {
+	emitShape := true
+	if len(logClusterShape) > 0 {
+		emitShape = logClusterShape[0]
+	}
 	return &AutoscalerEventLogger{
-		logger: logger,
+		logger:          logger,
+		logClusterShape: emitShape,
 	}, nil
 }
 
@@ -46,14 +55,14 @@ func NewAutoscalerEventLogger(logger *event.EventLoggerAdapter) (*AutoscalerEven
 // - WARNING: infeasible resource requests, gang requests and cluster constraints
 //
 // Parameters:
-// - clusterResources: the current total cluster resources, keyed by resource
-//   name (e.g. "CPU") with the quantity as value
-// - launchRequests: the node launch requests of this scheduling step
-// - terminateRequests: the node termination requests of this scheduling step
-// - infeasibleRequests: the individual resource requests that cannot be satisfied
-// - infeasibleGangRequests: the gang/placement-group requests that cannot be scheduled
-// - infeasibleClusterResourceConstraints: the cluster-level resource constraints
-//   that cannot be satisfied
+//   - clusterResources: the current total cluster resources, keyed by resource
+//     name (e.g. "CPU") with the quantity as value
+//   - launchRequests: the node launch requests of this scheduling step
+//   - terminateRequests: the node termination requests of this scheduling step
+//   - infeasibleRequests: the individual resource requests that cannot be satisfied
+//   - infeasibleGangRequests: the gang/placement-group requests that cannot be scheduled
+//   - infeasibleClusterResourceConstraints: the cluster-level resource constraints
+//     that cannot be satisfied
 func (ael *AutoscalerEventLogger) LogClusterSchedulingUpdate(
 	clusterResources map[string]float64,
 	launchRequests []*proto.LaunchRequest,
@@ -63,7 +72,7 @@ func (ael *AutoscalerEventLogger) LogClusterSchedulingUpdate(
 	infeasibleClusterResourceConstraints []*proto.ClusterResourceConstraint,
 ) error {
 	// Record node launch events.
-	if len(launchRequests) > 0 {
+	if ael.logClusterShape && len(launchRequests) > 0 {
 		// Count the launched nodes per node type.
 		launchTypeCount := make(map[string]int32)
 		for _, req := range launchRequests {
@@ -81,7 +90,7 @@ func (ael *AutoscalerEventLogger) LogClusterSchedulingUpdate(
 	}
 
 	// Record node termination events.
-	if len(terminateRequests) > 0 {
+	if ael.logClusterShape && len(terminateRequests) > 0 {
 		// Count the terminated nodes per (termination reason, node type).
 		terminationByCausesAndType := make(map[[2]string]int)
 		for _, req := range terminateRequests {
@@ -112,7 +121,7 @@ func (ael *AutoscalerEventLogger) LogClusterSchedulingUpdate(
 	}
 
 	// Record cluster shape changes (whenever there is a launch or a termination).
-	if len(launchRequests) > 0 || len(terminateRequests) > 0 {
+	if ael.logClusterShape && (len(launchRequests) > 0 || len(terminateRequests) > 0) {
 		// Total CPU resources (defaults to 0).
 		numCPUs := clusterResources["CPU"]
 		logStr := fmt.Sprintf("Resized to %d CPUs", int(numCPUs))

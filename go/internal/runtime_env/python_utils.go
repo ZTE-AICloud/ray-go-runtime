@@ -25,8 +25,12 @@ import (
 
 // getRayFile returns the value of ray.__file__.
 var getRayFile = func() (string, error) {
-	// Obtain ray.__file__ by invoking the Python interpreter.
-	cmd := exec.Command("python", "-c", "import ray; print(ray.__file__)")
+	pythonCmd, err := getPythonExecutable()
+	if err != nil {
+		return "", fmt.Errorf("failed to get Python executable: %w", err)
+	}
+	// Obtain ray.__file__ by invoking the resolved Python interpreter.
+	cmd := exec.Command(pythonCmd, "-c", "import ray; print(ray.__file__)")
 	output, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to execute python command: %w", err)

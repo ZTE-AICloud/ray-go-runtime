@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//  http://www.apache.org/licenses/LICENSE-2.0
+//	http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -70,17 +70,17 @@ type TrainHead struct {
 	// physMu guards physicalStats, the per-node physical stats cache (node id ->
 	// reporter JSON) used to enrich worker gpus/processStats, aligned with the
 	// Python DataSource.node_physical_stats.
-	physMu         sync.RWMutex
-	physicalStats  map[string]map[string]interface{}
+	physMu        sync.RWMutex
+	physicalStats map[string]map[string]interface{}
 }
 
 // New creates a TrainHead backed by the given GCS client.
 func New(cfg *head.HeadConfig, client *head.GCSClient) *TrainHead {
 	return &TrainHead{
-		cfg:            cfg,
-		client:         client,
-		info:           job.NewJobInfoStorageClient(client),
-		physicalStats:  map[string]map[string]interface{}{},
+		cfg:           cfg,
+		client:        client,
+		info:          job.NewJobInfoStorageClient(client),
+		physicalStats: map[string]map[string]interface{}{},
 	}
 }
 
@@ -282,7 +282,29 @@ func (h *TrainHead) handleTrainV2Runs(w http.ResponseWriter, r *http.Request) {
 			http.StatusServiceUnavailable)
 		return
 	}
-	head.WriteRawJSON(w, http.StatusOK, map[string]interface{}{"train_runs": decorated})
+	writeTrainRunsResponse(w, r, decorated)
+}
+
+// writeTrainRunsResponse serializes a train runs response, redacting any nested
+// runtime_env secrets (such as job_details.runtime_env and
+// run_settings.run_config.worker_runtime_env) for browser requests, aligned
+// with _train_runs_response in python/ray/dashboard/modules/train/train_head.py.
+func writeTrainRunsResponse(w http.ResponseWriter, r *http.Request, decorated []map[string]interface{}) {
+	payload := interface{}(map[string]interface{}{"train_runs": decorated})
+	if head.ShouldRedactRuntimeEnv(r) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var generic interface{}
+		if err := json.Unmarshal(raw, &generic); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		payload = head.RedactRuntimeEnvDeep(generic)
+	}
+	head.WriteRawJSON(w, http.StatusOK, payload)
 }
 
 // decorateTrainV2Runs assembles the decorated V2 train runs, aligned with
@@ -447,7 +469,7 @@ func (h *TrainHead) handleTrainV1Runs(w http.ResponseWriter, r *http.Request) {
 			http.StatusServiceUnavailable)
 		return
 	}
-	head.WriteRawJSON(w, http.StatusOK, map[string]interface{}{"train_runs": decorated})
+	writeTrainRunsResponse(w, r, decorated)
 }
 
 // decorateTrainV1Runs assembles the decorated V1 train runs, aligned with
