@@ -221,7 +221,9 @@ func testDriverContext() error {
 // actor-context semantics: a concrete actor ID, a usable current-actor handle,
 // and cluster-wide queries resolving from the worker.
 func testActorContext() error {
-	handle, err := api.Actor[*userfuncs.RuntimeContextProbe]((*userfuncs.RuntimeContextProbe)(nil)).Create()
+	handle, err := api.Actor[*userfuncs.RuntimeContextProbe]((*userfuncs.RuntimeContextProbe)(nil)).
+		WithResources(map[string]float64{"CPU": 1}).
+		Create()
 	if err != nil {
 		return fmt.Errorf("create RuntimeContextProbe actor failed: %w", err)
 	}

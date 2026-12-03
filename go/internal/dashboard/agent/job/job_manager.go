@@ -44,6 +44,7 @@ const (
 	rayStreamRuntimeEnvLogToJobDriverLogEnvVar = "RAY_STREAM_RUNTIME_ENV_LOG_TO_JOB_DRIVER_LOG"
 	rayWorkerNiceness                          = "RAY_worker_niceness"
 	noSetCudaVisibleDevicesEnvVar              = "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"
+	noSetCNVisibleDevicesEnvVar                = "RAY_EXPERIMENTAL_NOSET_CN_VISIBLE_DEVICES"
 	noSetAscendRTVisibleDevicesEnvVar          = "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"
 	// rayInternalDashboardNamespace is the job config namespace of the agent's
 	// driver runtime, composed like the Python job manager's
@@ -386,15 +387,7 @@ func (m *JobManager) getSupervisorRuntimeEnv(userRuntimeEnv map[string]interface
 	if err != nil {
 		return "", fmt.Errorf("failed to build supervisor runtime env: %w", err)
 	}
-	envVars, _ := userRuntimeEnv["env_vars"].(map[string]interface{})
-	if envVars == nil {
-		envVars = map[string]interface{}{}
-	}
-	envVars[rayWorkerNiceness] = "0"
-	if !resourcesSpecified {
-		envVars[noSetCudaVisibleDevicesEnvVar] = "1"
-		envVars[noSetAscendRTVisibleDevicesEnvVar] = "1"
-	}
+	envVars := buildSupervisorEnvVars(userRuntimeEnv, resourcesSpecified)
 	if err := env.Set("env_vars", envVars); err != nil {
 		return "", fmt.Errorf("failed to set supervisor runtime env env_vars: %w", err)
 	}
@@ -415,6 +408,23 @@ func (m *JobManager) getSupervisorRuntimeEnv(userRuntimeEnv map[string]interface
 		return "", fmt.Errorf("failed to serialize supervisor runtime env: %w", err)
 	}
 	return infoJSON, nil
+}
+
+// buildSupervisorEnvVars prepares the env_vars map for a job supervisor actor,
+// injecting RAY_worker_niceness and the NOSET_*_VISIBLE_DEVICES flags when no
+// explicit entrypoint resources were requested.
+func buildSupervisorEnvVars(userRuntimeEnv map[string]interface{}, resourcesSpecified bool) map[string]interface{} {
+	envVars, _ := userRuntimeEnv["env_vars"].(map[string]interface{})
+	if envVars == nil {
+		envVars = map[string]interface{}{}
+	}
+	envVars[rayWorkerNiceness] = "0"
+	if !resourcesSpecified {
+		envVars[noSetCudaVisibleDevicesEnvVar] = "1"
+		envVars[noSetCNVisibleDevicesEnvVar] = "1"
+		envVars[noSetAscendRTVisibleDevicesEnvVar] = "1"
+	}
+	return envVars
 }
 
 // submitJob records a pending job, creates its supervisor actor, and starts

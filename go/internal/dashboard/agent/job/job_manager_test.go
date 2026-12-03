@@ -121,6 +121,20 @@ func TestGetSupervisorRuntimeEnvSerializationError(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to serialize user runtime env")
 }
 
+func TestGetSupervisorRuntimeEnvNoSetVars(t *testing.T) {
+	envVars := buildSupervisorEnvVars(nil, false)
+	assert.Equal(t, "1", envVars[noSetCudaVisibleDevicesEnvVar])
+	assert.Equal(t, "1", envVars[noSetCNVisibleDevicesEnvVar])
+	assert.Equal(t, "1", envVars[noSetAscendRTVisibleDevicesEnvVar])
+	assert.Equal(t, "0", envVars[rayWorkerNiceness])
+
+	envVarsWithRes := buildSupervisorEnvVars(nil, true)
+	assert.NotContains(t, envVarsWithRes, noSetCudaVisibleDevicesEnvVar)
+	assert.NotContains(t, envVarsWithRes, noSetCNVisibleDevicesEnvVar)
+	assert.NotContains(t, envVarsWithRes, noSetAscendRTVisibleDevicesEnvVar)
+	assert.Equal(t, "0", envVarsWithRes[rayWorkerNiceness])
+}
+
 // TestSubmitJobRuntimeEnvSerializationFailure routes the same failure through
 // submitJob: the job is recorded and immediately marked FAILED with the
 // supervisor-start error type, instead of running with a silently emptied
