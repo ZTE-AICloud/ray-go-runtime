@@ -646,6 +646,41 @@ class TestCpuSampling(unittest.TestCase):
         compute_cpu_pct(r2, prev, clk_tck=100)
         self.assertEqual(r2[0]["cpu_pct"], 50.0)
 
+    def test_main_accepts_soak_scenario(self):
+        import csv
+
+        import mem_sampler
+
+        with tempfile.TemporaryDirectory() as root:
+            out_csv = os.path.join(root, "soak.csv")
+            rc = mem_sampler.main(
+                [
+                    "--out",
+                    out_csv,
+                    "--arm",
+                    "b",
+                    "--repeat",
+                    "1",
+                    "--scenario",
+                    "soak",
+                    "--phase",
+                    "load",
+                    "--interval",
+                    "0.05",
+                    "--duration",
+                    "0.01",
+                    "--proc-root",
+                    root,
+                    "--cgroup-root",
+                    os.path.join(root, "missing_cgroup"),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.exists(out_csv))
+            with open(out_csv, newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(rows, [])
+
 
 if __name__ == "__main__":
     unittest.main()

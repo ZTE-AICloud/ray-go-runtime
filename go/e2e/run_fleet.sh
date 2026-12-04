@@ -484,7 +484,10 @@ check_driver_names() {
 write_results_json() {
   local out_path="$1" phase="$2" cluster_addr="$3"
   mkdir -p "$(dirname "$out_path")"
-  python3 - "$out_path" "$phase" "$cluster_addr" <<'PY'
+  # Pass the script via -c rather than `python3 - <<'PY'`, because redirecting
+  # stdin for a heredoc replaces the pipe and leaves sys.stdin empty.
+  local py_script
+  py_script=$(cat <<'PY'
 import json
 import sys
 from datetime import datetime, timezone
@@ -538,6 +541,8 @@ with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2, ensure_ascii=False)
     fh.write("\n")
 PY
+)
+  python3 -c "$py_script" "$out_path" "$phase" "$cluster_addr"
 }
 
 main() {
@@ -599,7 +604,7 @@ main() {
     return 0
   fi
 
-  printf '%s\n' "${json_records[@]}" | write_results_json "$JSON_OUT" "$PHASE" "$CLUSTER_ADDRESS"
+  printf '%s\n' ${json_records[@]+"${json_records[@]}"} | write_results_json "$JSON_OUT" "$PHASE" "$CLUSTER_ADDRESS"
 
   printf '\n===== fleet summary (phase %s) =====\n' "$PHASE"
   printf '%s\n' "${results[@]}" | tee "$RESULTS/summary.txt"

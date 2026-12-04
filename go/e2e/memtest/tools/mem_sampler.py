@@ -622,7 +622,7 @@ def main(argv=None):
     parser.add_argument("--out", required=True)
     parser.add_argument("--arm", required=True, choices=["a", "b"])
     parser.add_argument("--repeat", type=int, required=True)
-    parser.add_argument("--scenario", required=True, choices=["idle", "load"])
+    parser.add_argument("--scenario", required=True, choices=["idle", "load", "soak"])
     parser.add_argument("--phase", required=True, type=valid_phase)
     parser.add_argument("--pod", default="")
     parser.add_argument("--node", default="")
